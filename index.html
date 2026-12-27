@@ -18,11 +18,14 @@
 </head>
 <body>
 <section id="home" class="screen">
-  <header><h1>Scans</h1></header>
+  <header class="nav"><button id="homeBack" class="link"></button><button id="homeSel" class="link">Auswählen</button></header>
+  <button id="homeName" class="title"></button>
+  <p id="homeInfo" class="dim"></p>
   <div id="install" class="note" hidden>Bitte zuerst installieren: in Safari auf „Teilen“, dann „Zum Home-Bildschirm“. Nur dort bleiben deine Scans sicher gespeichert.</div>
   <div id="docs" class="list"></div>
   <p id="space" class="dim"></p>
-  <footer class="bar"><button id="new" class="primary">Neuer Scan</button></footer>
+  <footer class="bar" id="homeBar"><button id="newFolder">Neuer Ordner</button><button id="new" class="primary">Neuer Scan</button></footer>
+  <footer class="bar three" id="homeSelBar" hidden><button data-a="move">Verschieben</button><button data-a="export">Exportieren</button><button data-a="del" class="red">Löschen</button></footer>
 </section>
 
 <section id="doc" class="screen" hidden>
@@ -30,7 +33,8 @@
   <button id="docName" class="title"></button>
   <p id="docInfo" class="dim"></p>
   <div id="grid" class="grid"></div>
-  <footer class="bar"><button id="docScan">Weiter scannen</button><button id="docExport" class="primary">Exportieren</button></footer>
+  <footer class="bar" id="docBar"><button id="docScan">Weiter scannen</button><button id="docExport" class="primary">Exportieren</button></footer>
+  <footer class="bar three" id="docSelBar" hidden><button data-a="move">Verschieben</button><button data-a="export">Exportieren</button><button data-a="del" class="red">Löschen</button></footer>
 </section>
 
 <section id="cam" class="screen dark" hidden>

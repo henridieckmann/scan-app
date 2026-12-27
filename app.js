@@ -16,15 +16,16 @@ const fail = e => { console.error(e); toast(/quota/i.test(e && (e.name + e.messa
 /* Auswahlblatt: liefert den Schlüssel des Knopfs oder null */
 function sheet(title, text, buttons, input) {
   return new Promise(ok => {
-    const d = $('sheet'); let res = null; if (d.open) d.close();
+    const d = $('sheet'); if (d.open) d.close();
     const field = input != null ? el('input', { value: input, enterKeyHint: 'done' }) : null;
-    const done = v => { res = v; d.close(); };
+    /* sofort antworten; das close-Ereignis kommt verspätet und darf ein neues Blatt nicht treffen */
+    const done = v => { d.onclose = null; if (d.open) d.close(); ok(v); };
     d.replaceChildren(el('h2', { textContent: title })); if (text) d.append(el('p', { textContent: text }));
     if (field) { d.append(field); field.onkeydown = e => { if (e.key === 'Enter') done(field.value.trim()); }; }
     for (const [k, label, cls] of buttons) d.append(el('button', { textContent: label, className: cls || '', onclick: () => done(field ? field.value.trim() : k) }));
     d.append(el('button', { textContent: 'Abbrechen', className: 'link', onclick: () => done(null) }));
     d.onclick = e => { if (e.target === d) done(null); };
-    d.onclose = () => { d.onclose = null; ok(res); };
+    d.onclose = () => { if (!d.open) done(null); };
     d.showModal(); if (field) field.select();
   });
 }
@@ -37,26 +38,112 @@ const freeUrls = () => { urls.forEach(u => URL.revokeObjectURL(u)); urls = []; }
 const mb = n => n > 1e9 ? (n / 1e9).toFixed(1).replace('.', ',') + ' GB' : Math.max(1, Math.round(n / 1e6)) + ' MB';
 const loadPages = async id => (await S.all('pages', id)).sort((a, b) => a.ord - b.ord);
 
-/* ---------- Startseite ---------- */
-async function home() {
-  doc = null; show('home'); freeUrls();
-  const [docs, all] = await Promise.all([S.all('docs'), S.all('pages')]);
-  const by = {}; for (const p of all) { const b = by[p.doc] || (by[p.doc] = { n: 0, first: p }); b.n++; if (p.ord < b.first.ord) b.first = p; }
-  docs.sort((a, b) => b.changed - a.changed);
-  $('docs').replaceChildren(...docs.map(d => {
-    const b = by[d.id];
-    return el('button', { onclick: () => openDoc(d.id).catch(fail) },
-      el('img', { alt: '', src: b ? blobUrl(b.first.thumb) : 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=' }),
-      el('span', {}, el('b', { textContent: d.name }), el('small', { textContent: `${b ? b.n : 0} Seiten · ${new Date(d.changed).toLocaleDateString('de-DE')}` })));
-  }));
-  if (!docs.length) $('docs').append(el('p', { className: 'empty', textContent: 'Noch keine Scans. Lege das Buch auf eine dunkle Fläche und tippe auf „Neuer Scan“.' }));
-  const e = navigator.storage && navigator.storage.estimate && await navigator.storage.estimate().catch(() => null);
-  $('space').textContent = e && docs.length ? `${mb(e.usage)} belegt · alles liegt nur auf diesem Gerät` : '';
+/* ---------- Ablage: Ordner und Scans ---------- */
+let folder = null, hsel = null, shelf = { folders: [], docs: [], by: {} };
+const nPages = n => `${n} ${n === 1 ? 'Seite' : 'Seiten'}`, nScans = n => `${n} ${n === 1 ? 'Scan' : 'Scans'}`;
+const byName = (a, b) => a.name.localeCompare(b.name, 'de', { numeric: true });
+const FOLDER = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M2.5 6.5A2.5 2.5 0 0 1 5 4h4.2c.6 0 1.2.25 1.6.7L12.2 6H19a2.5 2.5 0 0 1 2.5 2.5v9A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5z"/></svg>';
+function unique(name, taken) { let n = name, i = 2; const t = new Set(taken); while (t.has(n)) n = `${name} (${i++})`; return n; }
+async function readShelf() {
+  const [folders, docs, all] = await Promise.all([S.all('folders'), S.all('docs'), S.all('pages')]), by = {};
+  for (const p of all) { const b = by[p.doc] || (by[p.doc] = { n: 0, first: p }); b.n++; if (p.ord < b.first.ord) b.first = p; }
+  shelf = { folders: folders.sort(byName), docs: docs.sort((a, b) => b.changed - a.changed), by };
+  /* Ordner weg, Scan noch da: zurück auf die oberste Ebene */
+  const ids = new Set(folders.map(f => f.id)); docs.forEach(d => { if (d.folder && !ids.has(d.folder)) d.folder = null; });
 }
+const inFolder = id => shelf.docs.filter(d => (d.folder || null) === id);
+const pagesIn = docs => docs.reduce((a, d) => a + (shelf.by[d.id] ? shelf.by[d.id].n : 0), 0);
+async function home(keep) {
+  doc = null; show('home'); if (!keep) hsel = null; await readShelf(); drawShelf();
+  const e = navigator.storage && navigator.storage.estimate && await navigator.storage.estimate().catch(() => null);
+  $('space').textContent = e && shelf.docs.length ? `${mb(e.usage)} belegt · alles liegt nur auf diesem Gerät` : '';
+}
+function drawShelf() {
+  freeUrls(); const f = shelf.folders.find(x => x.id === folder); if (!f) folder = null;
+  const docs = inFolder(folder), row = (id, pic, name, info, open) => el('button', { className: hsel && hsel.has(id) ? 'sel' : '', onclick: e => {
+    if (!hsel) return open(); hsel.has(id) ? hsel.delete(id) : hsel.add(id); e.currentTarget.classList.toggle('sel'); shelfInfo();
+  } }, ...(hsel ? [el('span', { className: 'tick' })] : []), pic, el('span', { className: 'txt' }, el('b', { textContent: name }), el('small', { textContent: info })));
+  const rows = folder ? [] : shelf.folders.map(x => { const d = inFolder(x.id); return row(x.id, el('span', { className: 'pic', innerHTML: FOLDER }), x.name, `${nScans(d.length)} · ${nPages(pagesIn(d))}`, () => { folder = x.id; drawShelf(); }); });
+  rows.push(...docs.map(d => { const b = shelf.by[d.id]; return row(d.id, el('img', { alt: '', src: b ? blobUrl(b.first.thumb) : 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=' }), d.name, `${nPages(b ? b.n : 0)} · ${new Date(d.changed).toLocaleDateString('de-DE')}`, () => openDoc(d.id).catch(fail)); }));
+  $('docs').replaceChildren(...rows); $('docs').scrollTop = 0;
+  if (!rows.length) $('docs').append(el('p', { className: 'empty', textContent: folder ? 'Dieser Ordner ist leer. Tippe auf „Neuer Scan“ oder verschiebe Scans hierher.' : 'Noch keine Scans. Lege das Buch auf eine dunkle Fläche und tippe auf „Neuer Scan“.' }));
+  $('homeName').textContent = f ? f.name : 'Scans'; shelfInfo();
+}
+const shelfIds = () => [...(folder ? [] : shelf.folders.map(f => f.id)), ...inFolder(folder).map(d => d.id)];
+/* Ausgewählte Scans, bei Ordnern samt Inhalt, ältester zuerst */
+const pickedFolders = () => shelf.folders.filter(f => hsel.has(f.id));
+const pickedDocs = () => shelf.docs.filter(d => hsel.has(d.id) || (d.folder && hsel.has(d.folder))).sort((a, b) => a.created - b.created);
+function shelfInfo() {
+  const n = shelfIds().length, all = hsel && hsel.size === n;
+  $('homeBack').textContent = hsel ? (all ? 'Keine auswählen' : 'Alle auswählen') : folder ? '‹ Scans' : '';
+  $('homeSel').textContent = hsel ? 'Fertig' : folder ? 'Mehr' : 'Auswählen'; $('homeSel').hidden = !hsel && !folder && !n;
+  const d = hsel ? pickedDocs() : [];
+  $('homeInfo').textContent = hsel ? (hsel.size ? `${hsel.size} ausgewählt · ${nPages(pagesIn(d))}` : 'Antippen zum Auswählen') : folder ? `${nScans(n)} · ${nPages(pagesIn(inFolder(folder)))}` : '';
+  $('homeBar').hidden = !!hsel; $('homeSelBar').hidden = !hsel; $('newFolder').hidden = !!folder;
+  for (const b of $('homeSelBar').children) b.disabled = !hsel || !hsel.size || (b.dataset.a === 'export' && !pagesIn(d)) || (b.dataset.a === 'move' && !d.length);
+}
+$('homeBack').onclick = () => {
+  if (hsel) { const ids = shelfIds(); hsel = new Set(hsel.size === ids.length ? [] : ids); return drawShelf(); }
+  folder = null; drawShelf();
+};
+$('homeSel').onclick = async () => {
+  if (hsel) { hsel = null; return drawShelf(); }
+  if (!folder) { hsel = new Set(); return drawShelf(); }
+  const f = shelf.folders.find(x => x.id === folder), docs = inFolder(folder), a = await sheet(f.name, '', [...(docs.length ? [['sel', 'Scans auswählen'], ['exp', 'Ganzen Ordner exportieren']] : []), ['name', 'Umbenennen'], ['del', 'Ordner löschen', 'red']]);
+  if (a === 'sel') { hsel = new Set(); drawShelf(); }
+  if (a === 'exp') exportDocs(docs.slice().sort((x, y) => x.created - y.created), f.name).catch(fail);
+  if (a === 'name') renameFolder().catch(fail);
+  if (a === 'del') removeItems([f], docs).catch(fail);
+};
+$('homeName').onclick = () => { if (folder && !hsel) renameFolder().catch(fail); };
+async function renameFolder() {
+  const f = shelf.folders.find(x => x.id === folder), n = await sheet('Ordnername', '', [['ok', 'Speichern', 'primary']], f.name); if (!n) return;
+  await S.tx(s => { s.folders.put({ ...f, name: n }); }); await home();
+}
+async function makeFolder() {
+  const n = await sheet('Neuer Ordner', '', [['ok', 'Anlegen', 'primary']], ''); if (!n) return null;
+  const f = { id: uid(), name: unique(n, shelf.folders.map(x => x.name)), created: Date.now() };
+  await S.tx(s => { s.folders.put(f); }); return f;
+}
+$('newFolder').onclick = async () => { try { if (await makeFolder()) await home(); } catch (e) { fail(e); } };
+/* Zielordner wählen: liefert Ordner-ID, null für oberste Ebene oder undefined bei Abbruch */
+async function pickFolder(count, current) {
+  const list = shelf.folders.filter(f => f.id !== current), a = await sheet(`${nScans(count)} verschieben`, '', [...(current ? [['root', 'Aus dem Ordner herausnehmen']] : []), ...list.map(f => ['f:' + f.id, f.name]), ['new', 'Neuer Ordner …', 'primary']]);
+  if (a === 'new') { const f = await makeFolder(); return f ? f.id : undefined; }
+  return a === 'root' ? null : a ? a.slice(2) : undefined;
+}
+async function moveDocs(docs, to) {
+  await S.tx(async s => { for (const { id } of docs) { const d = await S.req(s.docs.get(id)); if (d) { d.folder = to; s.docs.put(d); } } });
+}
+/* Scans und Ordner mit einer einzigen Rückfrage löschen */
+async function removeItems(folders, docs) {
+  const n = pagesIn(docs), what = folders.length ? `${folders.length === 1 ? `Ordner „${folders[0].name}“` : `${folders.length} Ordner`}${docs.length ? ` und ${nScans(docs.length)}` : ''}` : docs.length === 1 ? `„${docs[0].name}“` : nScans(docs.length);
+  const inside = folders.length && docs.length && docs.every(d => folders.some(f => f.id === d.folder));
+  const a = await sheet(`${what} löschen?`, docs.length ? `${nPages(n)} werden endgültig gelöscht. Das lässt sich nicht rückgängig machen.` : 'Es sind keine Scans betroffen.', [['y', docs.length ? 'Endgültig löschen' : 'Löschen', 'red'], ...(inside ? [['keep', 'Nur Ordner löschen, Scans behalten']] : [])]);
+  if (!a) return false;
+  if (a === 'y') await deleteDocs(docs.map(d => d.id)); else await moveDocs(docs, null);
+  await S.tx(s => { folders.forEach(f => s.folders.delete(f.id)); });
+  if (folders.some(f => f.id === folder)) folder = null;
+  await home(); toast(a === 'y' ? 'Gelöscht' : 'Ordner gelöscht, Scans behalten'); return true;
+}
+async function deleteDocs(ids) {
+  for (const id of ids) {
+    const [shots, ps] = await Promise.all([S.all('shots', id), S.all('pages', id)]); Ocr.drop(ps.map(p => p.id));
+    await S.tx(s => { ps.forEach(p => rmPage(s, p.id)); shots.forEach(x => { s.shots.delete(x.id); s.blobs.delete('o:' + x.id); }); s.docs.delete(id); });
+  }
+}
+$('homeSelBar').onclick = async e => {
+  const a = e.target.dataset.a; if (!a || !hsel) return; const docs = pickedDocs(), fs = pickedFolders();
+  try {
+    if (a === 'del') await removeItems(fs, docs);
+    if (a === 'export') await exportDocs(docs, fs.length === 1 && docs.every(d => d.folder === fs[0].id) ? fs[0].name : folder ? shelf.folders.find(f => f.id === folder).name : 'Scans');
+    if (a === 'move') { const to = await pickFolder(docs.length, folder); if (to !== undefined) { await moveDocs(docs, to); await home(); toast(`${nScans(docs.length)} verschoben`); } }
+  } catch (x) { fail(x); }
+};
 $('new').onclick = async () => {
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   const now = Date.now();
-  const d = { id: uid(), name: 'Scan ' + new Date().toLocaleDateString('de-DE'), changed: now, created: now, double: true, sideRot: 270 };
+  const d = { id: uid(), name: unique('Scan ' + new Date().toLocaleDateString('de-DE'), shelf.docs.map(x => x.name)), changed: now, created: now, double: true, sideRot: 270, folder };
   startCam(d).catch(fail);  // Kamera direkt beim Antippen starten
   await S.tx(s => { s.docs.put(d); }).catch(fail);
 };
@@ -83,27 +170,35 @@ function drawDoc() {
 function docInfo() {
   const open = pages.filter(p => !p.ocr).length, bad = pages.filter(flag).length, eta = Ocr.eta;
   $('docInfo').textContent = sel ? `${sel.size} ausgewählt` : `${pages.length} Seiten` + (open ? ` · Texterkennung ${pages.length - open}/${pages.length}` + (eta ? `, noch ca. ${eta > 90 ? Math.round(eta / 60) + ' min' : eta + ' s'}` : '') : pages.length ? ' · Text erkannt' : '') + (bad ? ` · ${bad} prüfen` : '');
-  $('docMore').textContent = sel ? 'Fertig' : 'Mehr';
-  $('docScan').textContent = sel ? 'Verschieben' : 'Weiter scannen'; $('docExport').textContent = sel ? 'Löschen' : 'Exportieren';
-  $('docScan').disabled = !!sel && !sel.size; $('docExport').disabled = sel ? !sel.size : !pages.length;
+  $('docMore').textContent = sel ? 'Fertig' : 'Mehr'; const f = shelf.folders.find(x => x.id === doc.folder);
+  $('docBack').textContent = sel ? (sel.size === pages.length ? 'Keine auswählen' : 'Alle auswählen') : '‹ ' + (f ? f.name : 'Scans');
+  $('docBar').hidden = !!sel; $('docSelBar').hidden = !sel; $('docExport').disabled = !pages.length;
+  for (const b of $('docSelBar').children) b.disabled = !sel || !sel.size;
 }
-$('docBack').onclick = () => home().catch(fail);
+$('docBack').onclick = () => {
+  if (!sel) return home().catch(fail);
+  sel = new Set(sel.size === pages.length ? [] : pages.map(p => p.id)); [...$('grid').children].forEach((b, i) => b.classList.toggle('sel', sel.has(pages[i].id))); docInfo();
+};
 $('docName').onclick = async () => { const n = await sheet('Name', '', [['ok', 'Speichern', 'primary']], doc.name); if (n) { doc.name = n; await saveDoc(); $('docName').textContent = n; } };
 const saveDoc = () => { doc.changed = Date.now(); const d = doc; return S.tx(s => { s.docs.put(d); }); };
-$('docScan').onclick = () => sel ? moveSel().catch(fail) : startCam(doc).catch(fail);
-$('docExport').onclick = () => (sel ? delSel() : exportDoc()).catch(fail);
+$('docScan').onclick = () => startCam(doc).catch(fail);
+$('docExport').onclick = () => exportDocs([doc], doc.name).catch(fail);
+$('docSelBar').onclick = e => {
+  const a = e.target.dataset.a; if (!a || !sel) return;
+  (a === 'move' ? moveSel() : a === 'del' ? delSel() : exportFiles([{ name: doc.name + ' (Auswahl)', docs: [doc.id], only: new Set(sel) }])).catch(fail);
+};
 $('docMore').onclick = async () => {
   if (sel) { sel = null; return drawDoc(); }
-  const a = await sheet(doc.name, '', [['sel', 'Seiten auswählen'], ['imp', 'Fotos importieren'], ['flip', 'Alle Seiten um 180° drehen'], ['orig', 'Originalfotos löschen (spart Platz)'], ['del', 'Scan löschen', 'red']]);
+  const a = await sheet(doc.name, '', [['sel', 'Seiten auswählen'], ['folder', 'In Ordner verschieben'], ['imp', 'Fotos importieren'], ['flip', 'Alle Seiten um 180° drehen'], ['orig', 'Originalfotos löschen (spart Platz)'], ['del', 'Scan löschen', 'red']]);
   if (a === 'sel') { sel = new Set(); drawDoc(); }
+  if (a === 'folder') { const to = await pickFolder(1, doc.folder).catch(fail); if (to !== undefined) { doc.folder = to; await saveDoc().catch(fail); await readShelf(); docInfo(); toast('Verschoben'); } }
   if (a === 'imp') importPhotos();
   if (a === 'flip') flipAll().catch(fail);
   if (a === 'orig' && await sheet('Originalfotos löschen?', 'Danach lassen sich Zuschnitt und Drehung nicht mehr ändern. Die fertigen Seiten bleiben.', [['y', 'Löschen', 'red']])) {
     const shots = await S.all('shots', doc.id); await S.tx(s => { shots.forEach(x => s.blobs.delete('o:' + x.id)); }); toast('Originalfotos gelöscht');
   }
   if (a === 'del' && await sheet(`„${doc.name}“ löschen?`, `${pages.length} Seiten werden endgültig gelöscht.`, [['y', 'Endgültig löschen', 'red']])) {
-    const id = doc.id, shots = await S.all('shots', id), ps = await S.all('pages', id); Ocr.drop(ps.map(p => p.id));
-    await S.tx(s => { ps.forEach(p => rmPage(s, p.id)); shots.forEach(x => { s.shots.delete(x.id); s.blobs.delete('o:' + x.id); }); s.docs.delete(id); });
+    await deleteDocs([doc.id]);
     home().catch(fail);
   }
 };
@@ -130,8 +225,9 @@ async function renumber() {
   /* frisch lesen, damit parallel erkannter Text nicht überschrieben wird */
   await S.tx(async s => { for (const [id, o] of ord) { const p = await S.req(s.pages.get(id)); if (p && p.ord !== o) { p.ord = o; s.pages.put(p); } } });
 }
+let exporting = null;
 Ocr.onDone = p => {
-  checkSide(p);
+  checkSide(p); if (exporting) exporting.delete(p.id);
   const i = pages.findIndex(x => x.id === p.id); if (i >= 0) { Object.assign(pages[i], { ocr: p.ocr, conf: p.conf, words: p.words }); }
   if (screen === 'doc' && doc && p.doc === doc.id) { const b = $('grid').children[i], f = flag(pages[i] || p); if (b && f) { b.lastChild.className = 'warn'; b.lastChild.textContent = `${i + 1} · ${f}`; } docInfo(); }
 };
@@ -150,7 +246,7 @@ function checkSide(p) {
       await S.tx(async s => { const x = await S.req(s.docs.get(d.id)); if (x) { Object.assign(x, { sideOk: d.sideOk, sideRot: d.sideRot }); s.docs.put(x); } });
     } else if (shot.rot === d.sideOk) return;
     for (const x of await S.all('shots', d.id)) if (!x.manual && x.rot % 180 && x.rot !== d.sideOk) await redoShot(x.id, { ...turned(x, 180), manual: false });
-    if (screen === 'doc' && doc && doc.id === d.id && !sel) { pages = await loadPages(d.id); drawDoc(); }
+    if (screen === 'doc' && doc && doc.id === d.id && !sel && !exporting) { pages = await loadPages(d.id); drawDoc(); }
   }).catch(e => console.error(e));
 }
 
@@ -327,7 +423,8 @@ async function leaveCam() {
   const d = doc; cam.on = false; closeStream(); if (cam.wake) { cam.wake.release().catch(() => {}); cam.wake = null; }
   state('Seiten werden gespeichert …'); await cam.chain.catch(() => {}); cam.replace = null;
   await S.tx(async s => { const x = await S.req(s.docs.get(d.id)); if (x) { x.changed = Date.now(); s.docs.put(x); } });
-  pages = await loadPages(d.id); if (cam.insert) await renumber();
+  pages = await loadPages(d.id); if (!pages.length) { await deleteDocs([d.id]); return home(); } // nichts gescannt: keinen leeren Scan liegen lassen
+  if (cam.insert) await renumber();
   await openDoc(d.id); if (!cam.insert) $('grid').scrollTop = 1e7;
 }
 $('camDone').onclick = $('camLast').onclick = () => leaveCam().catch(fail);
@@ -402,39 +499,60 @@ $('cropCancel').onclick = () => openView(at).catch(fail);
 $('cropOk').onclick = async () => { $('cropOk').disabled = true; try { await redoShot(cr.shot.id, { quad: cr.q, cut: cr.cut }); await reView(cr.page.id); } catch (e) { fail(e); } finally { $('cropOk').disabled = false; } };
 
 /* ---------- Export ---------- */
-async function exportDoc() {
-  const d = $('sheet'), name = doc.name.replace(/[\\/:*?"<>|]/g, '-'), id = doc.id; let stop = false, skip = false;
-  if (d.open) d.close();
-  const h = el('h2', { textContent: 'PDF wird vorbereitet' }), t = el('p'), bar = el('progress', { max: pages.length, value: 0 }), box = el('div');
+async function exportDocs(docs, name) {
+  docs = docs.slice(); if (docs.length < 2) return exportFiles([{ name: docs[0].name, docs: [docs[0].id] }]);
+  const a = await sheet(`${nScans(docs.length)} exportieren`, 'In einer gemeinsamen PDF stehen die Scans vom ältesten zum neuesten.', [['many', 'Eine PDF pro Scan', 'primary'], ['one', 'Alles in einer PDF']]);
+  if (a === 'one') return exportFiles([{ name, docs: docs.map(d => d.id) }]);
+  if (a === 'many') return exportFiles(docs.map(d => ({ name: d.name, docs: [d.id] })));
+}
+/* groups: je Eintrag entsteht eine PDF aus einem oder mehreren Scans, bei „only“ nur aus diesen Seiten */
+async function exportFiles(groups) {
+  const d = $('sheet'); let stop = false, skip = false; if (d.open) d.close();
+  const h = el('h2', { textContent: 'PDF wird vorbereitet' }), t = el('p'), bar = el('progress', { max: 1, value: 0 }), box = el('div');
   const cancel = el('button', { className: 'link', textContent: 'Abbrechen', onclick: () => d.close() });
-  d.replaceChildren(h, t, bar, box, cancel); d.onclick = null; d.onclose = () => { stop = true; d.onclose = null; }; d.showModal(); lock();
+  d.replaceChildren(h, t, bar, box, cancel); d.onclick = null; d.onclose = () => { if (d.open) return; stop = true; d.onclose = null; }; d.showModal(); lock();
+  const read = async () => { for (const g of groups) { g.pages = []; for (const id of g.docs) g.pages.push(...(await loadPages(id)).filter(p => !g.only || g.only.has(p.id))); } groups = groups.filter(g => g.pages.length); return groups.flatMap(g => g.pages); };
   try {
-    pages = await loadPages(id); Ocr.add(pages.filter(p => !p.ocr).map(p => p.id));
-    if (pages.some(p => !p.ocr)) box.replaceChildren(el('button', { textContent: 'Nicht warten, ohne restlichen Text', onclick: () => { skip = true; } }));
-    for (let n; !stop && !skip && (n = pages.filter(p => !p.ocr).length);) {
-      const e = Ocr.eta; bar.value = pages.length - n;
-      t.textContent = `Texterkennung ${pages.length - n} von ${pages.length}` + (e ? ` · noch ca. ${e > 90 ? Math.round(e / 60) + ' min' : e + ' s'}` : '') + '. App bitte offen lassen.' + (Ocr.problem ? ' Problem: ' + Ocr.problem : '');
-      await new Promise(r => setTimeout(r, 500));
+    let all = await read(); const total = all.length; bar.max = total;
+    if (!total) throw new Error('Keine Seiten vorhanden');
+    /* Nach dem Warten frisch lesen: gedrehte Seiten kommen noch einmal in die Texterkennung */
+    for (let open; !stop && !skip && (open = all.filter(p => !p.ocr)).length;) {
+      exporting = new Set(open.map(p => p.id)); Ocr.add([...exporting], true);
+      if (!box.firstChild) box.replaceChildren(el('button', { textContent: 'Nicht warten, ohne restlichen Text', onclick: () => { skip = true; } }));
+      for (let n; !stop && !skip && (n = exporting.size);) {
+        const e = Ocr.etaFor(n); bar.value = total - n;
+        t.textContent = `Texterkennung ${total - n} von ${total}` + (e ? ` · noch ca. ${e > 90 ? Math.round(e / 60) + ' min' : e + ' s'}` : '') + '. App bitte offen lassen.' + (Ocr.problem ? ' Problem: ' + Ocr.problem : '');
+        await new Promise(r => setTimeout(r, 400));
+      }
+      await turning; all = await read();
     }
     if (stop) return; box.replaceChildren();
-    let txt = '', no = 0;
-    const pdf = await Pdf.build(doc.name, pages.length, async i => {
-      if (stop) throw new Error('stop'); const p = pages[i], [jpg, lines] = await Promise.all([S.get('blobs', 'p:' + p.id), S.get('blobs', 't:' + p.id)]);
-      if (!lines) no++; txt += `--- Seite ${i + 1} ---\n${lines ? Pdf.plain(lines) : ''}\n\n`; return { jpg, w: p.w, h: p.h, lines, wide: p.w > p.h * 0.95 };
-    }, i => { bar.value = i; t.textContent = `Seite ${i} von ${pages.length}`; });
-    if (stop) return;
-    const fp = new File([pdf], name + '.pdf', { type: 'application/pdf' }), ft = new File([txt], name + '.txt', { type: 'text/plain' });
-    h.textContent = 'PDF ist fertig'; bar.remove(); t.textContent = `${pages.length} Seiten · ${mb(pdf.size)}` + (no ? ` · ${no} Seiten ohne Text` : ' · durchsuchbar');
-    box.replaceChildren(el('button', { className: 'primary', textContent: 'PDF teilen oder sichern', onclick: () => give(fp) }), el('button', { textContent: 'Nur Text teilen (.txt)', onclick: () => give(ft) }));
+    let txt = '', no = 0, done = 0, size = 0; const files = [], names = [];
+    for (const g of groups) {
+      const name = unique(g.name.replace(/[\\/:*?"<>|]/g, '-').trim() || 'Scan', names); names.push(name); if (groups.length > 1) txt += `===== ${g.name} =====\n\n`;
+      const pdf = await Pdf.build(g.name, g.pages.length, async i => {
+        if (stop) throw new Error('stop'); const p = g.pages[i], [jpg, lines] = await Promise.all([S.get('blobs', 'p:' + p.id), S.get('blobs', 't:' + p.id)]);
+        if (!lines) no++; txt += `--- Seite ${i + 1} ---\n${lines ? Pdf.plain(lines) : ''}\n\n`; return { jpg, w: p.w, h: p.h, lines, wide: p.w > p.h * 0.95 };
+      }, () => { bar.value = ++done; t.textContent = `Seite ${done} von ${total}`; });
+      files.push(new File([pdf], name + '.pdf', { type: 'application/pdf' })); size += pdf.size;
+    }
+    if (stop) return; const many = files.length > 1;
+    h.textContent = many ? `${files.length} PDFs sind fertig` : 'PDF ist fertig'; bar.remove(); t.textContent = `${nPages(total)} · ${mb(size)}` + (no ? ` · ${no} Seiten ohne Text` : ' · durchsuchbar');
+    const ft = new File([txt], (many ? 'Scans' : files[0].name.slice(0, -4)) + '.txt', { type: 'text/plain' });
+    box.replaceChildren(el('button', { className: 'primary', textContent: many ? 'PDFs teilen oder sichern' : 'PDF teilen oder sichern', onclick: () => give(files) }), el('button', { textContent: 'Nur Text teilen (.txt)', onclick: () => give([ft]) }));
     cancel.textContent = 'Schließen';
   } catch (e) { if (!stop) { d.close(); fail(e); } }
-  finally { if (cam.wake && !cam.on) { cam.wake.release().catch(() => {}); cam.wake = null; } }
+  finally { exporting = null; if (cam.wake && !cam.on) { cam.wake.release().catch(() => {}); cam.wake = null; } }
 }
-async function give(file) {
-  if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.maxTouchPoints) {
-    try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== 'AbortError') fail(e); }
-  } else { const u = URL.createObjectURL(file); el('a', { href: u, download: file.name }).click(); setTimeout(() => URL.revokeObjectURL(u), 60000); }
+async function give(files) {
+  if (navigator.canShare && navigator.canShare({ files }) && navigator.maxTouchPoints) {
+    try { await navigator.share({ files }); } catch (e) { if (e.name !== 'AbortError') fail(e); }
+  } else for (const file of files) { const u = URL.createObjectURL(file); el('a', { href: u, download: file.name }).click(); setTimeout(() => URL.revokeObjectURL(u), 60000); await new Promise(r => setTimeout(r, 250)); }
 }
+
+/* Neue Fassung geladen: auf der Startseite gleich übernehmen */
+let hadSw = navigator.serviceWorker && navigator.serviceWorker.controller;
+if (hadSw) navigator.serviceWorker.addEventListener('controllerchange', () => { if (screen === 'home' && !hsel && !$('sheet').open && !jobs.size) location.reload(); });
 
 /* ---------- Start ---------- */
 $('install').hidden = standalone || !/iPhone|iPad/.test(navigator.userAgent);

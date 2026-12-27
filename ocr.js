@@ -49,11 +49,15 @@
     } finally { if (w) w.terminate(); runners--; if (queue.length && runners < limit) run(); }
   }
   g.Ocr = {
-    add(ids, first) { for (const id of ids) if (!queue.includes(id)) first ? queue.unshift(id) : queue.push(id); while (runners < Math.min(limit, queue.length)) run(); },
+    add(ids, first) {
+      if (first) { const s = new Set(ids); for (let i = queue.length; i--;) if (s.has(queue[i])) queue.splice(i, 1); }
+      const fresh = ids.filter(id => !busy.has(id) && !queue.includes(id)); first ? queue.unshift(...fresh) : queue.push(...fresh);
+      while (runners < Math.min(limit, queue.length)) run(); },
     setLimit(n) { limit = n; while (runners < Math.min(limit, queue.length)) run(); },
     drop(ids) { const s = new Set(ids); for (let i = queue.length; i--;) if (s.has(queue[i])) queue.splice(i, 1); },
     get left() { return queue.length + busy.size; },
     get eta() { return avg ? Math.ceil((queue.length + busy.size) * avg / Math.max(1, limit)) : 0; },
+    etaFor(n) { return avg ? Math.ceil(n * avg / Math.max(1, limit)) : 0; },
     get problem() { return problem; },
     set onDone(f) { onDone = f; }
   };
