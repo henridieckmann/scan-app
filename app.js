@@ -51,7 +51,10 @@ async function readShelf() {
   /* Ordner weg, Scan noch da: zurück auf die oberste Ebene */
   const ids = new Set(folders.map(f => f.id)); docs.forEach(d => { if (d.folder && !ids.has(d.folder)) d.folder = null; });
 }
-const inFolder = id => shelf.docs.filter(d => (d.folder || null) === id);
+/* Archiviertes taucht nur im Archiv auf, bleibt aber seinem Ordner zugeordnet */
+const ARCH = 'archiv';
+const inFolder = id => id === ARCH ? shelf.docs.filter(d => d.archived) : shelf.docs.filter(d => (d.folder || null) === id && !d.archived);
+const topFolders = () => folder === ARCH ? shelf.folders.filter(f => f.archived) : folder ? [] : shelf.folders.filter(f => !f.archived);
 const pagesIn = docs => docs.reduce((a, d) => a + (shelf.by[d.id] ? shelf.by[d.id].n : 0), 0);
 async function home(keep) {
   doc = null; show('home'); if (!keep) hsel = null; await readShelf(); drawShelf();
@@ -59,46 +62,74 @@ async function home(keep) {
   $('space').textContent = e && shelf.docs.length ? `${mb(e.usage)} belegt · alles liegt nur auf diesem Gerät` : '';
 }
 function drawShelf() {
-  freeUrls(); const f = shelf.folders.find(x => x.id === folder); if (!f) folder = null;
-  const docs = inFolder(folder), row = (id, pic, name, info, open) => el('button', { className: hsel && hsel.has(id) ? 'sel' : '', onclick: e => {
+  freeUrls(); G.open = null; const f = shelf.folders.find(x => x.id === folder); if (!f && folder !== ARCH) folder = null;
+  const nArch = shelf.folders.filter(x => x.archived).length + inFolder(ARCH).length; if (folder === ARCH && !nArch) folder = null;
+  const acts = () => { const a = el('span', { className: 'acts' }); for (const [k, t] of [['name', 'Umbenennen'], ['arch', folder === ARCH ? 'Zurückholen' : 'Archivieren'], ['del', 'Löschen']]) { const b = el('button', { textContent: t, tabIndex: -1 }); b.dataset.a = k; a.append(b); } return a; };
+  const docs = inFolder(folder), row = (id, pic, name, info, open) => el('div', { className: 'row' }, acts(), el('button', { className: hsel && hsel.has(id) ? 'sel' : '', onclick: e => {
     if (!hsel) return open(); hsel.has(id) ? hsel.delete(id) : hsel.add(id); e.currentTarget.classList.toggle('sel'); shelfInfo();
-  } }, ...(hsel ? [el('span', { className: 'tick' })] : []), pic, el('span', { className: 'txt' }, el('b', { textContent: name }), el('small', { textContent: info })));
-  const rows = folder ? [] : shelf.folders.map(x => { const d = inFolder(x.id); return row(x.id, el('span', { className: 'pic', innerHTML: FOLDER }), x.name, `${nScans(d.length)} · ${nPages(pagesIn(d))}`, () => { folder = x.id; drawShelf(); }); });
+  } }, ...(hsel ? [el('span', { className: 'tick' })] : []), pic, el('span', { className: 'txt' }, el('b', { textContent: name }), el('small', { textContent: info }))));
+  const rows = topFolders().map(x => { const d = inFolder(x.id); return row(x.id, el('span', { className: 'pic', innerHTML: FOLDER }), x.name, `${nScans(d.length)} · ${nPages(pagesIn(d))}`, () => { folder = x.id; drawShelf(); }); });
   rows.push(...docs.map(d => { const b = shelf.by[d.id]; return row(d.id, el('img', { alt: '', src: b ? blobUrl(b.first.thumb) : 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=' }), d.name, `${nPages(b ? b.n : 0)} · ${new Date(d.changed).toLocaleDateString('de-DE')}`, () => openDoc(d.id).catch(fail)); }));
-  $('docs').replaceChildren(...rows); $('docs').scrollTop = 0;
+  rows.forEach((r, i) => { const nf = topFolders().length; r.dataset.id = i < nf ? topFolders()[i].id : docs[i - nf].id; r.dataset.kind = i < nf ? 'folder' : 'doc'; });
+  if (!folder && nArch && !hsel) rows.push(el('button', { className: 'link', textContent: `Archiv (${nArch})`, onclick: () => { folder = ARCH; drawShelf(); } }));
+  const same = drawShelf.at === folder; drawShelf.at = folder; const top = $('docs').scrollTop; $('docs').replaceChildren(...rows); $('docs').scrollTop = same ? top : 0;
   if (!rows.length) $('docs').append(el('p', { className: 'empty', textContent: folder ? 'Dieser Ordner ist leer. Tippe auf „Neuer Scan“ oder verschiebe Scans hierher.' : 'Noch keine Scans. Lege das Buch auf eine dunkle Fläche und tippe auf „Neuer Scan“.' }));
-  $('homeName').textContent = f ? f.name : 'Scans'; shelfInfo();
+  $('homeName').textContent = folder === ARCH ? 'Archiv' : f ? f.name : 'Scans'; shelfInfo();
 }
-const shelfIds = () => [...(folder ? [] : shelf.folders.map(f => f.id)), ...inFolder(folder).map(d => d.id)];
+const shelfIds = () => [...topFolders().map(f => f.id), ...inFolder(folder).map(d => d.id)];
 /* Ausgewählte Scans, bei Ordnern samt Inhalt, ältester zuerst */
 const pickedFolders = () => shelf.folders.filter(f => hsel.has(f.id));
-const pickedDocs = () => shelf.docs.filter(d => hsel.has(d.id) || (d.folder && hsel.has(d.folder))).sort((a, b) => a.created - b.created);
+const pickedDocs = () => shelf.docs.filter(d => hsel.has(d.id) || (d.folder && !d.archived && hsel.has(d.folder))).sort((a, b) => a.created - b.created);
 function shelfInfo() {
   const n = shelfIds().length, all = hsel && hsel.size === n;
-  $('homeBack').textContent = hsel ? (all ? 'Keine auswählen' : 'Alle auswählen') : folder ? '‹ Scans' : '';
-  $('homeSel').textContent = hsel ? 'Fertig' : folder ? 'Mehr' : 'Auswählen'; $('homeSel').hidden = !hsel && !folder && !n;
+  $('homeBack').textContent = hsel ? (all ? 'Keine auswählen' : 'Alle auswählen') : folder ? (shelf.folders.some(x => x.id === folder && x.archived) ? '‹ Archiv' : '‹ Scans') : '';
+  $('homeSel').textContent = hsel ? 'Fertig' : folder && folder !== ARCH ? 'Mehr' : 'Auswählen'; $('homeSel').hidden = !hsel && !folder && !n;
   const d = hsel ? pickedDocs() : [];
-  $('homeInfo').textContent = hsel ? (hsel.size ? `${hsel.size} ausgewählt · ${nPages(pagesIn(d))}` : 'Antippen zum Auswählen') : folder ? `${nScans(n)} · ${nPages(pagesIn(inFolder(folder)))}` : '';
-  $('homeBar').hidden = !!hsel; $('homeSelBar').hidden = !hsel; $('newFolder').hidden = !!folder;
+  $('homeInfo').textContent = hsel ? (hsel.size ? `${hsel.size} ausgewählt · ${nPages(pagesIn(d))}` : 'Antippen zum Auswählen') : folder === ARCH ? 'Zum Zurückholen nach links wischen' : folder ? `${nScans(n)} · ${nPages(pagesIn(inFolder(folder)))}` : '';
+  $('homeBar').hidden = !!hsel || folder === ARCH; $('homeSelBar').hidden = !hsel; $('newFolder').hidden = !!folder;
   for (const b of $('homeSelBar').children) b.disabled = !hsel || !hsel.size || (b.dataset.a === 'export' && !pagesIn(d)) || (b.dataset.a === 'move' && !d.length);
 }
 $('homeBack').onclick = () => {
   if (hsel) { const ids = shelfIds(); hsel = new Set(hsel.size === ids.length ? [] : ids); return drawShelf(); }
-  folder = null; drawShelf();
+  folder = shelf.folders.some(x => x.id === folder && x.archived) ? ARCH : null; drawShelf();
 };
 $('homeSel').onclick = async () => {
   if (hsel) { hsel = null; return drawShelf(); }
-  if (!folder) { hsel = new Set(); return drawShelf(); }
+  if (!folder || folder === ARCH) { hsel = new Set(); return drawShelf(); }
   const f = shelf.folders.find(x => x.id === folder), docs = inFolder(folder), a = await sheet(f.name, '', [...(docs.length ? [['sel', 'Scans auswählen'], ['exp', 'Ganzen Ordner exportieren']] : []), ['name', 'Umbenennen'], ['del', 'Ordner löschen', 'red']]);
   if (a === 'sel') { hsel = new Set(); drawShelf(); }
   if (a === 'exp') exportDocs(docs.slice().sort((x, y) => x.created - y.created), f.name).catch(fail);
   if (a === 'name') renameFolder().catch(fail);
   if (a === 'del') removeItems([f], docs).catch(fail);
 };
-$('homeName').onclick = () => { if (folder && !hsel) renameFolder().catch(fail); };
+$('homeName').onclick = () => { if (folder && folder !== ARCH && !hsel) renameFolder().catch(fail); };
 async function renameFolder() {
-  const f = shelf.folders.find(x => x.id === folder), n = await sheet('Ordnername', '', [['ok', 'Speichern', 'primary']], f.name); if (!n) return;
-  await S.tx(s => { s.folders.put({ ...f, name: n }); }); await home();
+  return renameItem('folder', folder);
+}
+const itemOf = (kind, id) => (kind === 'folder' ? shelf.folders : shelf.docs).find(x => x.id === id);
+/* Einzelne Felder ändern, immer auf dem frisch gelesenen Eintrag */
+const patch = (kind, ids, change) => S.tx(async s => { const st = kind === 'folder' ? s.folders : s.docs; for (const id of ids) { const x = await S.req(st.get(id)); if (x) st.put(Object.assign(x, change)); } });
+async function renameItem(kind, id) {
+  const x = itemOf(kind, id), n = await sheet(kind === 'folder' ? 'Ordnername' : 'Name', '', [['ok', 'Speichern', 'primary']], x.name); if (!n) return;
+  await patch(kind, [id], { name: n }); await home();
+}
+async function archiveItem(kind, id) {
+  const x = itemOf(kind, id), to = !x.archived; await patch(kind, [id], { archived: to }); await home();
+  toast(to ? `„${x.name}“ archiviert` : `„${x.name}“ zurückgeholt`, 'Rückgängig', () => patch(kind, [id], { archived: !to }).then(() => home()).catch(fail));
+}
+const deleteItem = (kind, id) => { const x = itemOf(kind, id); return kind === 'folder' ? removeItems([x], inFolder(id)) : removeItems([], [x]); };
+const itemAction = (a, kind, id) => (a === 'name' ? renameItem(kind, id) : a === 'arch' ? archiveItem(kind, id) : deleteItem(kind, id));
+/* Lange gedrückt, ohne zu ziehen: dieselben Aktionen als Liste */
+async function itemMenu(kind, id) {
+  const x = itemOf(kind, id), docs = (kind === 'folder' ? inFolder(id) : [x]).slice().sort((a, b) => a.created - b.created);
+  const a = await sheet(x.name, '', [['name', 'Umbenennen'], ...(kind === 'doc' ? [['move', 'In Ordner verschieben']] : []), ...(pagesIn(docs) ? [['exp', 'Exportieren']] : []), ['arch', x.archived ? 'Zurückholen' : 'Archivieren'], ['del', 'Löschen', 'red']]);
+  if (a === 'exp') return exportDocs(docs, x.name);
+  if (a === 'move') { const to = await pickFolder(1, x.folder); if (to !== undefined) await dropInto([x], to); return; }
+  if (a) return itemAction(a, kind, id);
+}
+async function dropInto(docs, to) {
+  const old = docs.map(d => [d.id, d.folder || null, !!d.archived]), f = shelf.folders.find(x => x.id === to); await moveDocs(docs, to); await home();
+  toast(`${docs.length === 1 ? `„${docs[0].name}“` : nScans(docs.length)} ${f ? `in „${f.name}“` : 'aus dem Ordner'} verschoben`, 'Rückgängig', async () => { try { for (const [id, folder, archived] of old) await patch('doc', [id], { folder, archived }); await home(); } catch (e) { fail(e); } });
 }
 async function makeFolder() {
   const n = await sheet('Neuer Ordner', '', [['ok', 'Anlegen', 'primary']], ''); if (!n) return null;
@@ -108,12 +139,12 @@ async function makeFolder() {
 $('newFolder').onclick = async () => { try { if (await makeFolder()) await home(); } catch (e) { fail(e); } };
 /* Zielordner wählen: liefert Ordner-ID, null für oberste Ebene oder undefined bei Abbruch */
 async function pickFolder(count, current) {
-  const list = shelf.folders.filter(f => f.id !== current), a = await sheet(`${nScans(count)} verschieben`, '', [...(current ? [['root', 'Aus dem Ordner herausnehmen']] : []), ...list.map(f => ['f:' + f.id, f.name]), ['new', 'Neuer Ordner …', 'primary']]);
+  const list = shelf.folders.filter(f => f.id !== current && !f.archived), a = await sheet(`${nScans(count)} verschieben`, '', [...(current ? [['root', 'Aus dem Ordner herausnehmen']] : []), ...list.map(f => ['f:' + f.id, f.name]), ['new', 'Neuer Ordner …', 'primary']]);
   if (a === 'new') { const f = await makeFolder(); return f ? f.id : undefined; }
   return a === 'root' ? null : a ? a.slice(2) : undefined;
 }
 async function moveDocs(docs, to) {
-  await S.tx(async s => { for (const { id } of docs) { const d = await S.req(s.docs.get(id)); if (d) { d.folder = to; s.docs.put(d); } } });
+  await S.tx(async s => { for (const { id } of docs) { const d = await S.req(s.docs.get(id)); if (d) { d.folder = to; d.archived = false; s.docs.put(d); } } });
 }
 /* Scans und Ordner mit einer einzigen Rückfrage löschen */
 async function removeItems(folders, docs) {
@@ -148,6 +179,74 @@ $('new').onclick = async () => {
   await S.tx(s => { s.docs.put(d); }).catch(fail);
 };
 
+/* ---------- Gesten in der Ablage: wischen, halten, ziehen ---------- */
+const G = { row: null, mode: '', x: 0, y: 0, dx: 0, open: null, timer: 0, ghost: null, target: null, docs: [], raf: 0, quiet: 0 };
+const ACT = 252, face = r => r.lastElementChild;
+function closeRow() { if (G.open) { face(G.open).style.transform = ''; G.open.classList.remove('open'); G.open = null; } }
+function gStart(t, x, y) {
+  G.quiet = 0; // neue Berührung, neuer Klick
+  const r = t.closest('.row'); if (G.open && r !== G.open) { closeRow(); G.quiet = Date.now() + 400; return false; }
+  if (!r || t.closest('.acts')) return false;
+  Object.assign(G, { row: r, mode: 'wait', x, y, px: x, py: y, dx: 0, from: r === G.open ? -ACT : 0 });
+  clearTimeout(G.timer); G.timer = setTimeout(gHold, 420); return true;
+}
+/* Liefert true, wenn die App die Bewegung übernimmt und nicht gescrollt werden soll */
+function gMove(x, y) {
+  if (!G.row) return false; const dx = x - G.x, dy = y - G.y; G.px = x; G.py = y;
+  if (G.mode === 'wait') {
+    if (Math.hypot(dx, dy) < 9) return false; clearTimeout(G.timer);
+    if (hsel || Math.abs(dx) < Math.abs(dy) * 1.2 || (!G.from && dx > 0)) { G.row = null; return false; }
+    G.mode = 'swipe'; G.row.classList.add('live');
+  }
+  if (G.mode === 'swipe') { let v = G.from + dx; if (v > 0) v = 0; if (v < -ACT) v = -ACT + (v + ACT) * 0.25; G.dx = v; face(G.row).style.transform = `translateX(${v}px)`; return true; }
+  if (G.mode === 'held' && Math.hypot(dx, dy) > 8) gLift();
+  if (G.mode === 'drag') gDrag();
+  return true;
+}
+function gHold() { if (!G.row) return; closeRow(); G.mode = 'held'; if (navigator.vibrate) navigator.vibrate(10); face(G.row).style.transform = 'scale(.97)'; }
+function gLift() {
+  const r = G.row, id = r.dataset.id; face(r).style.transform = '';
+  if (r.dataset.kind === 'folder') { G.mode = 'dead'; toast('Ordner lassen sich nicht ineinander legen'); return; }
+  G.docs = hsel && hsel.has(id) ? pickedDocs() : [itemOf('doc', id)]; G.mode = 'drag'; const pic = r.querySelector('img');
+  G.ghost = el('div', { id: 'ghost' }, el('img', { alt: '', src: pic.src }), el('span', { textContent: G.docs.length > 1 ? nScans(G.docs.length) : G.docs[0].name })); document.body.append(G.ghost);
+  const ids = new Set(G.docs.map(d => d.id)); for (const x of $('docs').querySelectorAll('.row')) x.classList.toggle('lift', ids.has(x.dataset.id));
+  $('dropOut').hidden = !folder || folder === ARCH; gScroll();
+}
+function gDrag() {
+  G.ghost.style.transform = `translate(${Math.min(innerWidth - 200, Math.max(4, G.px - 60))}px, ${G.py - 74}px)`;
+  const hit = document.elementFromPoint(G.px, G.py), r = hit && (hit.closest('#dropOut') || hit.closest('.row[data-kind=folder]'));
+  if (r !== G.target) { if (G.target) G.target.classList.remove('drop'); G.target = r || null; if (r) r.classList.add('drop'); }
+}
+/* Am oberen und unteren Rand der Liste mitscrollen */
+function gScroll() {
+  if (G.mode !== 'drag') return; const b = $('docs').getBoundingClientRect(), v = G.py < b.top + 60 ? -8 : G.py > b.bottom - 60 ? 8 : 0;
+  if (v) { $('docs').scrollTop += v; gDrag(); } G.raf = requestAnimationFrame(gScroll);
+}
+function gEnd(cancel) {
+  clearTimeout(G.timer); cancelAnimationFrame(G.raf); const { row, mode, target, docs } = G; G.row = null; G.mode = ''; if (!row) return;
+  if (mode !== 'wait') G.quiet = Date.now() + 400; // der folgende Klick gehört zur Geste
+  if (mode === 'swipe') { row.classList.remove('live'); const open = !cancel && (G.from ? G.dx < -ACT * 0.75 : G.dx < -56); G.open = open ? row : null; row.classList.toggle('open', open); face(row).style.transform = open ? `translateX(${-ACT}px)` : ''; }
+  if (mode === 'held') { face(row).style.transform = ''; if (!cancel && !hsel) itemMenu(row.dataset.kind, row.dataset.id).catch(fail); }
+  if (mode === 'drag') {
+    G.ghost.remove(); G.ghost = G.target = null; $('dropOut').hidden = true; $('dropOut').classList.remove('drop');
+    for (const x of $('docs').querySelectorAll('.row')) x.classList.remove('lift', 'drop');
+    if (!cancel && target) dropInto(docs, target.id === 'dropOut' ? null : target.dataset.id).catch(fail);
+  }
+}
+const L = $('docs');
+L.addEventListener('touchstart', e => { if (e.touches.length > 1) return gEnd(true); gStart(e.target, e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+L.addEventListener('touchmove', e => { if (gMove(e.touches[0].clientX, e.touches[0].clientY) && e.cancelable) e.preventDefault(); }, { passive: false });
+L.addEventListener('touchend', e => { if (G.row && G.mode !== 'wait' && e.cancelable) e.preventDefault(); gEnd(false); }, { passive: false }); L.addEventListener('touchcancel', () => gEnd(true));
+L.addEventListener('scroll', () => { if (G.mode === 'wait') { clearTimeout(G.timer); G.row = null; } }, { passive: true });
+L.addEventListener('contextmenu', e => e.preventDefault()); L.addEventListener('dragstart', e => e.preventDefault());
+/* Maus am PC: gleiche Gesten */
+L.addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse' || e.button || !gStart(e.target, e.clientX, e.clientY)) return;
+  const m = x => gMove(x.clientX, x.clientY), u = () => { removeEventListener('pointermove', m); removeEventListener('pointerup', u); gEnd(false); }; addEventListener('pointermove', m); addEventListener('pointerup', u); });
+L.addEventListener('click', e => {
+  const b = e.target.closest('.acts button'); if (b) { e.stopPropagation(); const r = b.closest('.row'); closeRow(); itemAction(b.dataset.a, r.dataset.kind, r.dataset.id).catch(fail); return; }
+  if (Date.now() < G.quiet) { e.stopPropagation(); e.preventDefault(); } else if (G.open) { e.stopPropagation(); closeRow(); }
+}, true);
+
 /* ---------- Dokument ---------- */
 let sel = null;
 async function openDoc(id, keep) {
@@ -171,7 +270,7 @@ function docInfo() {
   const open = pages.filter(p => !p.ocr).length, bad = pages.filter(flag).length, eta = Ocr.eta;
   $('docInfo').textContent = sel ? `${sel.size} ausgewählt` : `${pages.length} Seiten` + (open ? ` · Texterkennung ${pages.length - open}/${pages.length}` + (eta ? `, noch ca. ${eta > 90 ? Math.round(eta / 60) + ' min' : eta + ' s'}` : '') : pages.length ? ' · Text erkannt' : '') + (bad ? ` · ${bad} prüfen` : '');
   $('docMore').textContent = sel ? 'Fertig' : 'Mehr'; const f = shelf.folders.find(x => x.id === doc.folder);
-  $('docBack').textContent = sel ? (sel.size === pages.length ? 'Keine auswählen' : 'Alle auswählen') : '‹ ' + (f ? f.name : 'Scans');
+  $('docBack').textContent = sel ? (sel.size === pages.length ? 'Keine auswählen' : 'Alle auswählen') : '‹ ' + (folder === ARCH ? 'Archiv' : f ? f.name : 'Scans');
   $('docBar').hidden = !!sel; $('docSelBar').hidden = !sel; $('docExport').disabled = !pages.length;
   for (const b of $('docSelBar').children) b.disabled = !sel || !sel.size;
 }
