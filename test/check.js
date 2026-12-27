@@ -1,0 +1,11 @@
+const fs=require('fs');require('../image.js');const I=globalThis.Img;const d=process.argv[2],n=process.argv[3],w=3840,h=2160;
+const t=JSON.parse(fs.readFileSync(d+'/truth.json','utf8'))[n];
+const big=new Uint8Array(fs.readFileSync(`${d}/b${n}.rgba`)),sm=new Uint8Array(fs.readFileSync(`${d}/s${n}.rgba`));
+let T=performance.now();const lap=()=>{const x=performance.now()-T;T=performance.now();return x|0};
+const q=I.detect(sm,360,202);const a=lap();
+const err=q&&Math.max(...q.map((p,i)=>Math.hypot((p[0]-t.quad[i][0])*w,(p[1]-t.quad[i][1])*h)))|0;
+const g=I.warp(big,w,h,I.pad(q||[[0,0],[1,0],[1,1],[0,1]],.012),4200);const b=lap();const c=I.gutter(g);const e=I.enhance(g);const f=lap();
+const x=Math.round(e.w*c),P=[I.crop(e,0,x),I.crop(e,x,e.w)].map(I.cleanBorder);
+console.log({n,cornerErrPx:err,detect:a,warp:b,enhance:f,cut:c.toFixed(3),size:P.map(p=>p.w+'x'+p.h),sharp:P.map(I.sharpness)});
+P.forEach((p,i)=>fs.writeFileSync(`${d}/p${n}_${i}_${p.w}x${p.h}.gray`,p.d));
+fs.writeFileSync(`${d}/sig${n}.json`,JSON.stringify(P.map(p=>Array.from(I.signature(p)))));

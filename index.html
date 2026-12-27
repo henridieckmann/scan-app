@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; connect-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<title>Scan</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Scan">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<section id="home" class="screen">
+  <header><h1>Scans</h1></header>
+  <div id="install" class="note" hidden>Bitte zuerst installieren: in Safari auf „Teilen“, dann „Zum Home-Bildschirm“. Nur dort bleiben deine Scans sicher gespeichert.</div>
+  <div id="docs" class="list"></div>
+  <p id="space" class="dim"></p>
+  <footer class="bar"><button id="new" class="primary">Neuer Scan</button></footer>
+</section>
+
+<section id="doc" class="screen" hidden>
+  <header class="nav"><button id="docBack" class="link">‹ Scans</button><button id="docMore" class="link">Mehr</button></header>
+  <button id="docName" class="title"></button>
+  <p id="docInfo" class="dim"></p>
+  <div id="grid" class="grid"></div>
+  <footer class="bar"><button id="docScan">Weiter scannen</button><button id="docExport" class="primary">Exportieren</button></footer>
+</section>
+
+<section id="cam" class="screen dark" hidden>
+  <video id="video" playsinline muted autoplay></video>
+  <svg id="edge"><polygon points=""></polygon></svg>
+  <div id="flash"></div>
+  <div class="camTop"><button id="camDone" class="pill">Fertig</button><span id="camState" class="pill">Kamera startet …</span><button id="camLight" class="pill" hidden>Licht</button></div>
+  <div class="camBottom">
+    <div class="modes"><div class="seg" id="segMode"><button data-v="2">Doppelseite</button><button data-v="1">Einzelseite</button></div><button id="camAuto" class="pill"></button></div>
+    <div class="shoot"><button id="camLast" aria-label="Letzte Seite ansehen"><img alt="" hidden></button><button id="shutter" aria-label="Aufnehmen"></button><span id="camCount">0</span></div>
+    <p id="camInfo"></p>
+  </div>
+</section>
+
+<section id="view" class="screen dark" hidden>
+  <div class="camTop"><button id="viewBack" class="pill">Fertig</button><span id="viewPos" class="pill"></span></div>
+  <div id="viewBox"><img id="viewImg" alt=""></div>
+  <div class="viewBar"><button data-a="prev">‹</button><button data-a="crop">Zuschnitt</button><button data-a="turn">Drehen</button><button data-a="redo">Neu scannen</button><button data-a="del">Löschen</button><button data-a="next">›</button></div>
+</section>
+
+<section id="crop" class="screen dark" hidden>
+  <div class="camTop"><button id="cropCancel" class="pill">Abbrechen</button><span class="pill">Ecken ziehen</span><button id="cropOk" class="pill on">Übernehmen</button></div>
+  <div id="cropBox"><img id="cropImg" alt=""><svg id="cropSvg"></svg></div>
+</section>
+
+<dialog id="sheet"></dialog>
+<div id="toast" hidden></div>
+<script src="vendor/tesseract.min.js"></script>
+<script src="image.js"></script>
+<script src="store.js"></script>
+<script src="pdf.js"></script>
+<script src="ocr.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

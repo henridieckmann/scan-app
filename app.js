@@ -1,0 +1,442 @@
+'use strict';
+const $ = id => document.getElementById(id), S = Store;
+const uid = () => crypto.randomUUID();
+const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+let doc = null, pages = [], screen = 'home', urls = [];
+
+/* ---------- Kleinkram: Hinweise, Dialoge, Ansichten ---------- */
+let toastT;
+function toast(text, action, fn) {
+  const t = $('toast'); t.replaceChildren(el('span', { textContent: text }));
+  if (action) t.append(el('button', { textContent: action, onclick: () => { t.hidden = true; fn(); } }));
+  t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, action ? 6000 : 2600);
+}
+const fail = e => { console.error(e); toast(/quota/i.test(e && (e.name + e.message)) ? 'Speicher auf dem iPhone ist voll' : 'Fehler: ' + (e && e.message || e)); };
+/* Auswahlblatt: liefert den Schlüssel des Knopfs oder null */
+function sheet(title, text, buttons, input) {
+  return new Promise(ok => {
+    const d = $('sheet'); let res = null; if (d.open) d.close();
+    const field = input != null ? el('input', { value: input, enterKeyHint: 'done' }) : null;
+    const done = v => { res = v; d.close(); };
+    d.replaceChildren(el('h2', { textContent: title })); if (text) d.append(el('p', { textContent: text }));
+    if (field) { d.append(field); field.onkeydown = e => { if (e.key === 'Enter') done(field.value.trim()); }; }
+    for (const [k, label, cls] of buttons) d.append(el('button', { textContent: label, className: cls || '', onclick: () => done(field ? field.value.trim() : k) }));
+    d.append(el('button', { textContent: 'Abbrechen', className: 'link', onclick: () => done(null) }));
+    d.onclick = e => { if (e.target === d) done(null); };
+    d.onclose = () => { d.onclose = null; ok(res); };
+    d.showModal(); if (field) field.select();
+  });
+}
+function show(name) {
+  screen = name; for (const s of ['home', 'doc', 'cam', 'view', 'crop']) $(s).hidden = s !== name;
+  Ocr.setLimit(name === 'cam' ? 1 : 2);
+}
+const blobUrl = buf => { const u = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' })); urls.push(u); return u; };
+const freeUrls = () => { urls.forEach(u => URL.revokeObjectURL(u)); urls = []; };
+const mb = n => n > 1e9 ? (n / 1e9).toFixed(1).replace('.', ',') + ' GB' : Math.max(1, Math.round(n / 1e6)) + ' MB';
+const loadPages = async id => (await S.all('pages', id)).sort((a, b) => a.ord - b.ord);
+
+/* ---------- Startseite ---------- */
+async function home() {
+  doc = null; show('home'); freeUrls();
+  const [docs, all] = await Promise.all([S.all('docs'), S.all('pages')]);
+  const by = {}; for (const p of all) { const b = by[p.doc] || (by[p.doc] = { n: 0, first: p }); b.n++; if (p.ord < b.first.ord) b.first = p; }
+  docs.sort((a, b) => b.changed - a.changed);
+  $('docs').replaceChildren(...docs.map(d => {
+    const b = by[d.id];
+    return el('button', { onclick: () => openDoc(d.id).catch(fail) },
+      el('img', { alt: '', src: b ? blobUrl(b.first.thumb) : 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=' }),
+      el('span', {}, el('b', { textContent: d.name }), el('small', { textContent: `${b ? b.n : 0} Seiten · ${new Date(d.changed).toLocaleDateString('de-DE')}` })));
+  }));
+  if (!docs.length) $('docs').append(el('p', { className: 'empty', textContent: 'Noch keine Scans. Lege das Buch auf eine dunkle Fläche und tippe auf „Neuer Scan“.' }));
+  const e = navigator.storage && navigator.storage.estimate && await navigator.storage.estimate().catch(() => null);
+  $('space').textContent = e && docs.length ? `${mb(e.usage)} belegt · alles liegt nur auf diesem Gerät` : '';
+}
+$('new').onclick = async () => {
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  const now = Date.now();
+  const d = { id: uid(), name: 'Scan ' + new Date().toLocaleDateString('de-DE'), changed: now, created: now, double: true, sideRot: 270 };
+  startCam(d).catch(fail);  // Kamera direkt beim Antippen starten
+  await S.tx(s => { s.docs.put(d); }).catch(fail);
+};
+
+/* ---------- Dokument ---------- */
+let sel = null;
+async function openDoc(id, keep) {
+  doc = await S.get('docs', id); if (!doc) return home();
+  pages = await loadPages(id); show('doc'); if (!keep) sel = null; drawDoc();
+  Ocr.add(pages.filter(p => !p.ocr).map(p => p.id));
+}
+const flag = p => p.edge === false ? 'Rand prüfen' : p.same ? 'doppelt?' : p.blur ? 'unscharf?' : p.ocr === 2 ? 'ohne Text' : p.words > 15 && p.conf < 60 ? 'Text unsicher' : '';
+function drawDoc() {
+  freeUrls(); $('docName').textContent = doc.name;
+  $('grid').replaceChildren(...pages.map((p, i) => {
+    const f = flag(p);
+    return el('button', { className: sel && sel.has(p.id) ? 'sel' : '', onclick: e => {
+      if (!sel) return openView(i);
+      sel.has(p.id) ? sel.delete(p.id) : sel.add(p.id); e.currentTarget.classList.toggle('sel'); docInfo();
+    } }, el('img', { alt: '', loading: 'lazy', src: blobUrl(p.thumb) }), el('span', { className: f ? 'warn' : '', textContent: f ? `${i + 1} · ${f}` : i + 1 }));
+  }));
+  docInfo();
+}
+function docInfo() {
+  const open = pages.filter(p => !p.ocr).length, bad = pages.filter(flag).length, eta = Ocr.eta;
+  $('docInfo').textContent = sel ? `${sel.size} ausgewählt` : `${pages.length} Seiten` + (open ? ` · Texterkennung ${pages.length - open}/${pages.length}` + (eta ? `, noch ca. ${eta > 90 ? Math.round(eta / 60) + ' min' : eta + ' s'}` : '') : pages.length ? ' · Text erkannt' : '') + (bad ? ` · ${bad} prüfen` : '');
+  $('docMore').textContent = sel ? 'Fertig' : 'Mehr';
+  $('docScan').textContent = sel ? 'Verschieben' : 'Weiter scannen'; $('docExport').textContent = sel ? 'Löschen' : 'Exportieren';
+  $('docScan').disabled = !!sel && !sel.size; $('docExport').disabled = sel ? !sel.size : !pages.length;
+}
+$('docBack').onclick = () => home().catch(fail);
+$('docName').onclick = async () => { const n = await sheet('Name', '', [['ok', 'Speichern', 'primary']], doc.name); if (n) { doc.name = n; await saveDoc(); $('docName').textContent = n; } };
+const saveDoc = () => { doc.changed = Date.now(); const d = doc; return S.tx(s => { s.docs.put(d); }); };
+$('docScan').onclick = () => sel ? moveSel().catch(fail) : startCam(doc).catch(fail);
+$('docExport').onclick = () => (sel ? delSel() : exportDoc()).catch(fail);
+$('docMore').onclick = async () => {
+  if (sel) { sel = null; return drawDoc(); }
+  const a = await sheet(doc.name, '', [['sel', 'Seiten auswählen'], ['imp', 'Fotos importieren'], ['flip', 'Alle Seiten um 180° drehen'], ['orig', 'Originalfotos löschen (spart Platz)'], ['del', 'Scan löschen', 'red']]);
+  if (a === 'sel') { sel = new Set(); drawDoc(); }
+  if (a === 'imp') importPhotos();
+  if (a === 'flip') flipAll().catch(fail);
+  if (a === 'orig' && await sheet('Originalfotos löschen?', 'Danach lassen sich Zuschnitt und Drehung nicht mehr ändern. Die fertigen Seiten bleiben.', [['y', 'Löschen', 'red']])) {
+    const shots = await S.all('shots', doc.id); await S.tx(s => { shots.forEach(x => s.blobs.delete('o:' + x.id)); }); toast('Originalfotos gelöscht');
+  }
+  if (a === 'del' && await sheet(`„${doc.name}“ löschen?`, `${pages.length} Seiten werden endgültig gelöscht.`, [['y', 'Endgültig löschen', 'red']])) {
+    const id = doc.id, shots = await S.all('shots', id), ps = await S.all('pages', id); Ocr.drop(ps.map(p => p.id));
+    await S.tx(s => { ps.forEach(p => rmPage(s, p.id)); shots.forEach(x => { s.shots.delete(x.id); s.blobs.delete('o:' + x.id); }); s.docs.delete(id); });
+    home().catch(fail);
+  }
+};
+const rmPage = (s, id) => { s.pages.delete(id); s.blobs.delete('p:' + id); s.blobs.delete('t:' + id); };
+/* Seiten löschen; Originalfoto verschwindet, sobald keine Seite mehr daran hängt */
+async function deletePages(ids) {
+  Ocr.drop(ids); const gone = new Set(ids), rest = pages.filter(p => !gone.has(p.id)), used = new Set(rest.map(p => p.shot));
+  const shots = new Set(pages.filter(p => gone.has(p.id) && !used.has(p.shot)).map(p => p.shot));
+  await S.tx(s => { ids.forEach(id => rmPage(s, id)); shots.forEach(x => { s.shots.delete(x); s.blobs.delete('o:' + x); }); });
+  pages = rest;
+}
+async function delSel() {
+  const n = sel.size; if (!await sheet(`${n} ${n === 1 ? 'Seite' : 'Seiten'} löschen?`, 'Das lässt sich nicht rückgängig machen.', [['y', 'Löschen', 'red']])) return;
+  await deletePages([...sel]); sel = null; drawDoc();
+}
+async function moveSel() {
+  const v = await sheet('Verschieben', `Nach welcher Seite einfügen? 0 = ganz an den Anfang, ${pages.length} = ans Ende`, [['ok', 'Verschieben', 'primary']], '');
+  if (!v) return; const at = Number(v); if (!Number.isInteger(at) || at < 0 || at > pages.length) return toast('Diese Seitenzahl gibt es nicht');
+  const a = pages.slice(0, at).filter(p => !sel.has(p.id)), m = pages.filter(p => sel.has(p.id)), b = pages.slice(at).filter(p => !sel.has(p.id));
+  pages = [...a, ...m, ...b]; await renumber(); sel = null; drawDoc();
+}
+async function renumber() {
+  const ord = new Map(pages.map((p, i) => [p.id, (i + 1) * 10])); pages.forEach(p => { p.ord = ord.get(p.id); });
+  /* frisch lesen, damit parallel erkannter Text nicht überschrieben wird */
+  await S.tx(async s => { for (const [id, o] of ord) { const p = await S.req(s.pages.get(id)); if (p && p.ord !== o) { p.ord = o; s.pages.put(p); } } });
+}
+Ocr.onDone = p => {
+  checkSide(p);
+  const i = pages.findIndex(x => x.id === p.id); if (i >= 0) { Object.assign(pages[i], { ocr: p.ocr, conf: p.conf, words: p.words }); }
+  if (screen === 'doc' && doc && p.doc === doc.id) { const b = $('grid').children[i], f = flag(pages[i] || p); if (b && f) { b.lastChild.className = 'warn'; b.lastChild.textContent = `${i + 1} · ${f}`; } docInfo(); }
+};
+
+/* Liegt das iPhone flach über dem Buch, weiß iOS nicht, wo oben ist. Der erkannte Text verrät es:
+   Kopfüber liest die Texterkennung nur Unsinn. Dann alle quer aufgenommenen Seiten umdrehen. */
+let turning = Promise.resolve();
+function checkSide(p) {
+  turning = turning.then(async () => {
+    const shot = await S.get('shots', p.shot), d = await S.get('docs', p.doc);
+    if (!shot || !d || shot.manual || shot.rot % 180 === 0) return;
+    if (d.sideOk == null) {
+      if (!(p.words >= 40) || (p.conf >= 60 && p.conf < 75)) return;
+      d.sideOk = d.sideRot = p.conf >= 75 ? shot.rot : (shot.rot + 180) % 360;
+      if (doc && doc.id === d.id) Object.assign(doc, { sideOk: d.sideOk, sideRot: d.sideRot });
+      await S.tx(async s => { const x = await S.req(s.docs.get(d.id)); if (x) { Object.assign(x, { sideOk: d.sideOk, sideRot: d.sideRot }); s.docs.put(x); } });
+    } else if (shot.rot === d.sideOk) return;
+    for (const x of await S.all('shots', d.id)) if (!x.manual && x.rot % 180 && x.rot !== d.sideOk) await redoShot(x.id, { ...turned(x, 180), manual: false });
+    if (screen === 'doc' && doc && doc.id === d.id && !sel) { pages = await loadPages(d.id); drawDoc(); }
+  }).catch(e => console.error(e));
+}
+
+/* ---------- Verarbeitung im Hintergrund ---------- */
+let worker, jobs = new Map(), jobNo = 0;
+function process(job, transfer) {
+  if (!worker) {
+    worker = new Worker('scan-worker.js');
+    worker.onmessage = e => { const j = jobs.get(e.data.id); jobs.delete(e.data.id); if (j) e.data.ok ? j.ok(e.data) : j.no(new Error(e.data.error)); };
+    worker.onerror = e => { worker.terminate(); worker = null; const l = [...jobs.values()]; jobs.clear(); l.forEach(j => j.no(new Error(e.message || 'Verarbeitung abgestürzt'))); };
+  }
+  return new Promise((ok, no) => { const id = ++jobNo; jobs.set(id, { ok, no }); worker.postMessage({ ...job, id }, transfer || []); });
+}
+const sharpLog = [];
+function isBlur(v) {
+  if (v == null) return false; const m = sharpLog.slice().sort((a, b) => a - b)[sharpLog.length >> 1];
+  sharpLog.push(v); if (sharpLog.length > 40) sharpLog.shift(); return sharpLog.length > 6 && v < m * 0.5;
+}
+/* Eine Aufnahme verarbeiten und in einem Rutsch speichern */
+async function addShot(d, bitmap, ord, replaceShot) {
+  const double = d.double, r = await process({ bitmap, double, sideRot: d.sideRot, doc: d.id }, [bitmap]), shot = uid();
+  const recs = r.pages.map((p, i) => ({ id: uid(), doc: d.id, shot, side: i, ord: ord + i, w: p.w, h: p.h, thumb: p.thumb, ocr: 0, edge: r.found, same: !replaceShot && r.same > 0.3, blur: isBlur(p.sharp) }));
+  const old = replaceShot ? (await S.all('pages', d.id)).filter(p => p.shot === replaceShot) : [];
+  await S.tx(s => {
+    s.shots.put({ id: shot, doc: d.id, quad: r.quad, cut: r.cut, rot: r.rot, double }); s.blobs.put(r.orig, 'o:' + shot);
+    recs.forEach((p, i) => { s.pages.put(p); s.blobs.put(r.pages[i].jpg, 'p:' + p.id); });
+    if (replaceShot) { old.forEach(p => rmPage(s, p.id)); s.shots.delete(replaceShot); s.blobs.delete('o:' + replaceShot); }
+  });
+  Ocr.drop(old.map(p => p.id)); Ocr.add(recs.map(p => p.id));
+  return { recs, r };
+}
+/* Vorhandene Aufnahme mit neuem Zuschnitt oder neuer Drehung rechnen */
+async function redoShot(id, change) {
+  const [shot, orig] = await Promise.all([S.get('shots', id), S.get('blobs', 'o:' + id)]);
+  if (!shot || !orig) { toast('Originalfoto wurde gelöscht'); return false; }
+  Object.assign(shot, change);
+  const r = await process({ orig, quad: shot.quad, cut: shot.cut, rot: shot.rot, double: shot.double });
+  const ids = []; shot.cut = r.cut;
+  await S.tx(async s => {
+    s.shots.put(shot);
+    for (const p of (await S.req(s.pages.index('doc').getAll(shot.doc))).filter(p => p.shot === id)) {
+      const n = r.pages[p.side]; if (!n) continue; ids.push(p.id);
+      Object.assign(p, { w: n.w, h: n.h, thumb: n.thumb, ocr: 0, tries: 0, edge: true, conf: null, words: 0 }); s.pages.put(p); s.blobs.put(n.jpg, 'p:' + p.id); s.blobs.delete('t:' + p.id);
+    }
+  });
+  Ocr.add(ids, true); return true;
+}
+const turned = (s, deg) => ({ rot: (s.rot + deg) % 360, cut: s.double && s.cut ? 1 - s.cut : s.cut, manual: true });
+async function flipAll() {
+  const shots = await S.all('shots', doc.id); let n = 0;
+  for (const x of shots) { toast(`Drehe ${++n}/${shots.length} …`); if (!await redoShot(x.id, turned(x, 180))) return; }
+  doc.sideRot = (doc.sideRot + 180) % 360; await saveDoc(); await openDoc(doc.id); toast('Alle Seiten gedreht');
+}
+function importPhotos() {
+  const i = el('input', { type: 'file', accept: 'image/*', multiple: true });
+  i.onchange = async () => {
+    let n = 0, d = doc, ord = (pages.length ? pages[pages.length - 1].ord : 0) + 10;
+    try {
+      for (const f of i.files) {
+        toast(`Importiere ${++n}/${i.files.length} …`); let b = await createImageBitmap(f);
+        const k = 5000 / Math.max(b.width, b.height);
+        if (k < 1) { const s = await createImageBitmap(b, { resizeWidth: Math.round(b.width * k), resizeHeight: Math.round(b.height * k), resizeQuality: 'high' }); b.close(); b = s; }
+        await addShot(d, b, ord); ord += 10;
+      }
+      await openDoc(d.id); toast(`${n} Fotos importiert`);
+    } catch (e) { fail(e); openDoc(d.id); }
+  };
+  i.click();
+}
+
+/* ---------- Kamera ---------- */
+const cam = { stream: null, on: false, busy: 0, nextOrd: 10, replace: null, count: 0, timer: 0, wake: null, chain: Promise.resolve() };
+const live = document.createElement('canvas'), lx = live.getContext('2d', { willReadFrequently: true });
+let actx = null;
+function click() {
+  try { const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = 1100; g.gain.setValueAtTime(0.12, actx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + 0.07); o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.08); } catch (_) {}
+}
+async function startCam(d, opt = {}) {
+  doc = d; show('cam'); cam.on = true; cam.replace = opt.replace || null; cam.insert = !!opt.replace;
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (_) {}
+  const opening = openStream();
+  pages = await loadPages(d.id); cam.count = pages.length;
+  cam.nextOrd = opt.ord != null ? opt.ord : (pages.length ? pages[pages.length - 1].ord : 0) + 10;
+  const last = pages[pages.length - 1]; setLast(last && last.thumb); $('camCount').textContent = cam.count; drawModes();
+  await opening; lock();
+}
+async function openStream() {
+  closeStream(); state('Kamera startet …');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return state('Kamera hier nicht verfügbar');
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+    if (!cam.on) { st.getTracks().forEach(t => t.stop()); return; }
+    cam.stream = st; const v = $('video'), t = st.getVideoTracks()[0]; v.srcObject = st; await v.play().catch(() => {});
+    const caps = t.getCapabilities ? t.getCapabilities() : {}; $('camLight').hidden = !caps.torch; $('camLight').classList.remove('on');
+    t.onended = () => { if (cam.on && !document.hidden) openStream(); };
+    auto.reset(); clearInterval(cam.timer); cam.timer = setInterval(tick, 125); state('Buch ins Bild halten');
+  } catch (e) { state(e.name === 'NotAllowedError' ? 'Kamera nicht erlaubt' : 'Kamera nicht verfügbar'); toast(e.name === 'NotAllowedError' ? 'Bitte Kamera erlauben: Einstellungen › Apps › Safari › Kamera' : 'Kamera: ' + e.message); }
+}
+function closeStream() { clearInterval(cam.timer); if (cam.stream) { cam.stream.getTracks().forEach(t => { t.onended = null; t.stop(); }); cam.stream = null; } $('video').srcObject = null; $('edge').firstElementChild.setAttribute('points', ''); }
+const lock = async () => { try { cam.wake = await navigator.wakeLock.request('screen'); } catch (_) {} };
+const state = t => { if ($('camState').textContent !== t) $('camState').textContent = t; };
+function setLast(buf) { const i = $('camLast').firstElementChild; i.hidden = !buf; if (buf) { if (i.src) URL.revokeObjectURL(i.src); i.src = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' })); } }
+function drawModes() {
+  for (const b of $('segMode').children) b.classList.toggle('on', (b.dataset.v === '2') === doc.double);
+  $('camAuto').textContent = auto.on ? 'Automatik an' : 'Automatik aus'; $('camAuto').classList.toggle('on', auto.on);
+}
+$('segMode').onclick = e => { if (!e.target.dataset.v) return; doc.double = e.target.dataset.v === '2'; drawModes(); saveDoc().catch(fail); };
+$('camAuto').onclick = () => { auto.on = !auto.on; localStorage.setItem('auto', auto.on ? '1' : '0'); auto.reset(); drawModes(); };
+$('camLight').onclick = async () => { const on = !$('camLight').classList.contains('on'); try { await cam.stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: on }] }); $('camLight').classList.toggle('on', on); } catch (_) { toast('Licht geht mit dieser Kamera nicht'); } };
+
+/* Automatik: Blättern erkennen, dann warten, bis Bild und Buchrand ruhig sind */
+const GW = 48, GH = 27;
+const auto = {
+  on: localStorage.getItem('auto') !== '0', armed: true, prev: null, still: 0, moved: 0, quad: null, miss: 0, n: 0,
+  reset() { this.armed = true; this.prev = null; this.still = -6; this.moved = 0; this.quad = null; this.miss = 0; }
+};
+function motion(px, w, h) {
+  const g = new Float32Array(GW * GH), c = new Uint16Array(GW * GH); let m = 0;
+  for (let y = 0; y < h; y += 2) { const r = ((y * GH / h) | 0) * GW; for (let x = 0; x < w; x += 2) { const k = r + ((x * GW / w) | 0); g[k] += px[(y * w + x) * 4 + 1]; c[k]++; } }
+  for (let i = 0; i < g.length; i++) { g[i] /= c[i] || 1; m += g[i] / g.length; }
+  let d = 0; if (auto.prev && auto.prev.length === g.length) for (let i = 0; i < g.length; i++) d += Math.abs((g[i] - m) - (auto.prev[i] - auto.mean)); else d = 99 * g.length;
+  auto.prev = g; auto.mean = m; return d / g.length;
+}
+function tick() {
+  const v = $('video'); if (!v.videoWidth || document.hidden || !cam.on) return;
+  const k = 360 / Math.max(v.videoWidth, v.videoHeight), w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
+  if (live.width !== w || live.height !== h) { live.width = w; live.height = h; auto.reset(); }
+  lx.drawImage(v, 0, 0, w, h); const px = lx.getImageData(0, 0, w, h).data, mv = motion(px, w, h);
+  auto.last = mv;
+  if (++auto.n % 2 === 0) {
+    const q = Img.detect(px, w, h);
+    if (q && auto.quad && Math.max(...q.map((p, i) => Math.hypot(p[0] - auto.quad[i][0], p[1] - auto.quad[i][1]))) > 0.025) auto.still = Math.min(auto.still, 1);
+    auto.quad = q; auto.miss = q ? 0 : auto.miss + 1; drawEdge(q, v);
+  }
+  if (mv > 9) auto.moved++; else if (mv < 5) auto.moved = Math.max(0, auto.moved - 0.25);
+  auto.still = mv < 5 ? auto.still + 1 : Math.min(auto.still, 0);
+  if (!auto.armed && auto.moved >= 2) { auto.armed = true; auto.still = 0; }
+  const wide = v.videoWidth > v.videoHeight, res = Math.max(v.videoWidth, v.videoHeight);
+  $('camInfo').textContent = doc.double && !wide && !(auto.quad && tall(auto.quad, v)) ? 'Tipp: iPhone quer halten, dann wird die Doppelseite schärfer' : res < 3000 ? `Kamera liefert nur ${v.videoWidth}×${v.videoHeight}` : '';
+  if (cam.busy > 2) return state('Einen Moment …');
+  if (!auto.on) return state(auto.quad ? 'Bereit' : 'Kein Buchrand erkannt');
+  if (!auto.armed) return state('Umblättern');
+  if (!auto.quad) return state(auto.miss > 6 ? 'Kein Rand: Knopf drücken' : 'Buch ins Bild halten');
+  if (auto.still < 5) return state('Ruhig halten');
+  auto.armed = false; auto.moved = 0; shoot();
+}
+const tall = (q, v) => Math.hypot((q[3][0] - q[0][0]) * v.videoWidth, (q[3][1] - q[0][1]) * v.videoHeight) > Math.hypot((q[1][0] - q[0][0]) * v.videoWidth, (q[1][1] - q[0][1]) * v.videoHeight);
+function drawEdge(q, v) {
+  const p = $('edge').firstElementChild; if (!q) return p.setAttribute('points', '');
+  const W = v.clientWidth, H = v.clientHeight, s = Math.min(W / v.videoWidth, H / v.videoHeight), w = v.videoWidth * s, h = v.videoHeight * s;
+  p.setAttribute('points', q.map(c => `${(W - w) / 2 + c[0] * w},${(H - h) / 2 + c[1] * h}`).join(' '));
+}
+async function shoot() {
+  const v = $('video'); if (!v.videoWidth || cam.busy > 2) return;
+  cam.busy++; const d = { ...doc }, ord = cam.nextOrd, rep = cam.replace; cam.nextOrd += 10; cam.replace = null;
+  $('flash').classList.remove('go'); void $('flash').offsetWidth; $('flash').classList.add('go'); click();
+  cam.count += rep ? 0 : d.double ? 2 : 1; $('camCount').textContent = cam.count;
+  auto.armed = false; auto.moved = 0;
+  try {
+    const bmp = await createImageBitmap(v);
+    const job = cam.chain = cam.chain.catch(() => {}).then(() => addShot(d, bmp, ord, rep));
+    const { recs, r } = await job; setLast(recs[recs.length - 1].thumb);
+    if (screen === 'cam') {
+      if (recs[0].same) toast('Diese Seite hast du wohl schon', 'Löschen', async () => { pages = await loadPages(d.id); await deletePages(recs.map(p => p.id)).catch(fail); cam.count = pages.length; $('camCount').textContent = cam.count; });
+      else if (!r.found) toast('Buchrand nicht erkannt, ganzes Bild gespeichert');
+      else if (recs.some(p => p.blur)) toast('Letzte Seite wirkt unscharf');
+    }
+    if (rep && cam.on) leaveCam();
+  } catch (e) { cam.count -= rep ? 0 : d.double ? 2 : 1; $('camCount').textContent = cam.count; if (rep) cam.replace = rep; auto.armed = true; fail(e); }
+  finally { cam.busy--; }
+}
+$('shutter').onclick = () => shoot();
+async function leaveCam() {
+  const d = doc; cam.on = false; closeStream(); if (cam.wake) { cam.wake.release().catch(() => {}); cam.wake = null; }
+  state('Seiten werden gespeichert …'); await cam.chain.catch(() => {}); cam.replace = null;
+  await S.tx(async s => { const x = await S.req(s.docs.get(d.id)); if (x) { x.changed = Date.now(); s.docs.put(x); } });
+  pages = await loadPages(d.id); if (cam.insert) await renumber();
+  await openDoc(d.id); if (!cam.insert) $('grid').scrollTop = 1e7;
+}
+$('camDone').onclick = $('camLast').onclick = () => leaveCam().catch(fail);
+document.addEventListener('visibilitychange', () => {
+  if (!cam.on) return;
+  if (document.hidden) closeStream(); else { openStream(); lock(); }
+});
+
+/* ---------- Einzelansicht ---------- */
+let at = 0, viewUrl = null;
+async function openView(i) {
+  at = Math.max(0, Math.min(pages.length - 1, i)); if (!pages.length) return openDoc(doc.id);
+  show('view'); const p = pages[at], buf = await S.get('blobs', 'p:' + p.id); if (pages[at] !== p) return;
+  if (viewUrl) URL.revokeObjectURL(viewUrl); viewUrl = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
+  $('viewBox').classList.remove('zoom'); $('viewImg').src = viewUrl; $('viewPos').textContent = `${at + 1} von ${pages.length}`;
+}
+$('viewBack').onclick = async () => { const i = at; await openDoc(doc.id); const b = $('grid').children[i]; if (b) b.scrollIntoView({ block: 'center' }); };
+$('viewImg').onclick = () => $('viewBox').classList.toggle('zoom');
+let tx0 = null;
+$('viewBox').addEventListener('touchstart', e => { tx0 = e.touches.length === 1 && !$('viewBox').classList.contains('zoom') ? e.touches[0].clientX : null; }, { passive: true });
+$('viewBox').addEventListener('touchend', e => { if (tx0 == null) return; const d = e.changedTouches[0].clientX - tx0; tx0 = null; if (d < -50 && at < pages.length - 1) openView(at + 1); if (d > 50 && at > 0) openView(at - 1); });
+document.querySelector('.viewBar').onclick = async e => {
+  const a = e.target.dataset.a, p = pages[at]; if (!a || !p) return;
+  try {
+    if (a === 'prev' && at > 0) await openView(at - 1);
+    if (a === 'next' && at < pages.length - 1) await openView(at + 1);
+    if (a === 'del' && await sheet(`Seite ${at + 1} löschen?`, 'Das lässt sich nicht rückgängig machen.', [['y', 'Löschen', 'red']])) { await deletePages([p.id]); await openView(at); }
+    if (a === 'turn') { const s = await S.get('shots', p.shot); if (await redoShot(p.shot, turned(s, s.double ? 180 : 90))) await reView(p.id); }
+    if (a === 'crop') await openCrop(p);
+    if (a === 'redo') {
+      const mates = pages.filter(x => x.shot === p.shot), s = await S.get('shots', p.shot);
+      if (await sheet('Neu scannen?', mates.length > 1 ? 'Die ganze Doppelseite wird durch die nächste Aufnahme ersetzt.' : 'Die Seite wird durch die nächste Aufnahme ersetzt.', [['y', 'Kamera öffnen', 'primary']])) await startCam({ ...doc, double: s.double }, { replace: p.shot, ord: Math.min(...mates.map(x => x.ord)) });
+    }
+  } catch (x) { fail(x); }
+};
+async function reView(id) { pages = await loadPages(doc.id); await openView(pages.findIndex(x => x.id === id)); }
+
+/* ---------- Zuschnitt von Hand ---------- */
+const cr = { shot: null, page: null, q: null, cut: null, url: null };
+async function openCrop(p) {
+  const [shot, orig] = await Promise.all([S.get('shots', p.shot), S.get('blobs', 'o:' + p.shot)]); if (!orig) return toast('Originalfoto wurde gelöscht');
+  Object.assign(cr, { shot, page: p, q: shot.quad.map(c => c.slice()), cut: shot.cut }); show('crop');
+  if (cr.url) URL.revokeObjectURL(cr.url); cr.url = URL.createObjectURL(new Blob([orig], { type: 'image/jpeg' }));
+  const i = $('cropImg'); i.src = cr.url; await i.decode().catch(() => {}); drawCrop();
+}
+function cropGeo() { const b = $('cropBox'), i = $('cropImg'), s = Math.min(b.clientWidth / i.naturalWidth, b.clientHeight / i.naturalHeight), w = i.naturalWidth * s, h = i.naturalHeight * s; return { x: (b.clientWidth - w) / 2, y: (b.clientHeight - h) / 2, w, h }; }
+const lerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+const cropTurn = () => [0, 1, 2, 3].map(i => cr.q[(i + 4 - cr.shot.rot / 90) % 4]);
+function drawCrop() {
+  const g = cropGeo(), P = c => [g.x + c[0] * g.w, g.y + c[1] * g.h], ns = (t, a) => { const e = document.createElementNS('http://www.w3.org/2000/svg', t); for (const k in a) e.setAttribute(k, a[k]); return e; };
+  const o = [ns('polygon', { points: cr.q.map(c => P(c).join()).join(' ') })];
+  if (cr.shot.double) { const t = cropTurn(), a = P(lerp(t[0], t[1], cr.cut)), b = P(lerp(t[3], t[2], cr.cut)), m = lerp(a, b, 0.5); o.push(ns('line', { x1: a[0], y1: a[1], x2: b[0], y2: b[1] }), ns('circle', { cx: m[0], cy: m[1], r: 15, 'data-i': 4 })); }
+  cr.q.forEach((c, i) => { const p = P(c); o.push(ns('circle', { cx: p[0], cy: p[1], r: 19, 'data-i': i })); });
+  $('cropSvg').replaceChildren(...o);
+}
+let drag = null;
+$('cropBox').onpointerdown = e => {
+  const g = cropGeo(), r = $('cropBox').getBoundingClientRect(), x = (e.clientX - r.left - g.x) / g.w, y = (e.clientY - r.top - g.y) / g.h, t = cropTurn();
+  const c = cr.q.concat(cr.shot.double ? [lerp(lerp(t[0], t[1], cr.cut), lerp(t[3], t[2], cr.cut), 0.5)] : []), d = c.map(p => Math.hypot((p[0] - x) * g.w, (p[1] - y) * g.h)), i = d.indexOf(Math.min(...d));
+  if (d[i] > 60) return; drag = { i, dx: c[i][0] - x, dy: c[i][1] - y }; $('cropBox').setPointerCapture(e.pointerId);
+};
+$('cropBox').onpointermove = e => {
+  if (!drag) return; const g = cropGeo(), r = $('cropBox').getBoundingClientRect(), k = v => Math.max(0, Math.min(1, v));
+  const x = k((e.clientX - r.left - g.x) / g.w + drag.dx), y = k((e.clientY - r.top - g.y) / g.h + drag.dy);
+  if (drag.i < 4) cr.q[drag.i] = [x, y];
+  else { const t = cropTurn(), a = lerp(t[0], t[3], 0.5), b = lerp(t[1], t[2], 0.5), ux = (b[0] - a[0]) * g.w, uy = (b[1] - a[1]) * g.h; cr.cut = Math.max(0.1, Math.min(0.9, ((x - a[0]) * g.w * ux + (y - a[1]) * g.h * uy) / (ux * ux + uy * uy))); }
+  drawCrop();
+};
+$('cropBox').onpointerup = $('cropBox').onpointercancel = () => { drag = null; };
+addEventListener('resize', () => { if (screen === 'crop') drawCrop(); });
+$('cropCancel').onclick = () => openView(at).catch(fail);
+$('cropOk').onclick = async () => { $('cropOk').disabled = true; try { await redoShot(cr.shot.id, { quad: cr.q, cut: cr.cut }); await reView(cr.page.id); } catch (e) { fail(e); } finally { $('cropOk').disabled = false; } };
+
+/* ---------- Export ---------- */
+async function exportDoc() {
+  const d = $('sheet'), name = doc.name.replace(/[\\/:*?"<>|]/g, '-'), id = doc.id; let stop = false, skip = false;
+  if (d.open) d.close();
+  const h = el('h2', { textContent: 'PDF wird vorbereitet' }), t = el('p'), bar = el('progress', { max: pages.length, value: 0 }), box = el('div');
+  const cancel = el('button', { className: 'link', textContent: 'Abbrechen', onclick: () => d.close() });
+  d.replaceChildren(h, t, bar, box, cancel); d.onclick = null; d.onclose = () => { stop = true; d.onclose = null; }; d.showModal(); lock();
+  try {
+    pages = await loadPages(id); Ocr.add(pages.filter(p => !p.ocr).map(p => p.id));
+    if (pages.some(p => !p.ocr)) box.replaceChildren(el('button', { textContent: 'Nicht warten, ohne restlichen Text', onclick: () => { skip = true; } }));
+    for (let n; !stop && !skip && (n = pages.filter(p => !p.ocr).length);) {
+      const e = Ocr.eta; bar.value = pages.length - n;
+      t.textContent = `Texterkennung ${pages.length - n} von ${pages.length}` + (e ? ` · noch ca. ${e > 90 ? Math.round(e / 60) + ' min' : e + ' s'}` : '') + '. App bitte offen lassen.' + (Ocr.problem ? ' Problem: ' + Ocr.problem : '');
+      await new Promise(r => setTimeout(r, 500));
+    }
+    if (stop) return; box.replaceChildren();
+    let txt = '', no = 0;
+    const pdf = await Pdf.build(doc.name, pages.length, async i => {
+      if (stop) throw new Error('stop'); const p = pages[i], [jpg, lines] = await Promise.all([S.get('blobs', 'p:' + p.id), S.get('blobs', 't:' + p.id)]);
+      if (!lines) no++; txt += `--- Seite ${i + 1} ---\n${lines ? Pdf.plain(lines) : ''}\n\n`; return { jpg, w: p.w, h: p.h, lines, wide: p.w > p.h * 0.95 };
+    }, i => { bar.value = i; t.textContent = `Seite ${i} von ${pages.length}`; });
+    if (stop) return;
+    const fp = new File([pdf], name + '.pdf', { type: 'application/pdf' }), ft = new File([txt], name + '.txt', { type: 'text/plain' });
+    h.textContent = 'PDF ist fertig'; bar.remove(); t.textContent = `${pages.length} Seiten · ${mb(pdf.size)}` + (no ? ` · ${no} Seiten ohne Text` : ' · durchsuchbar');
+    box.replaceChildren(el('button', { className: 'primary', textContent: 'PDF teilen oder sichern', onclick: () => give(fp) }), el('button', { textContent: 'Nur Text teilen (.txt)', onclick: () => give(ft) }));
+    cancel.textContent = 'Schließen';
+  } catch (e) { if (!stop) { d.close(); fail(e); } }
+  finally { if (cam.wake && !cam.on) { cam.wake.release().catch(() => {}); cam.wake = null; } }
+}
+async function give(file) {
+  if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.maxTouchPoints) {
+    try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== 'AbortError') fail(e); }
+  } else { const u = URL.createObjectURL(file); el('a', { href: u, download: file.name }).click(); setTimeout(() => URL.revokeObjectURL(u), 60000); }
+}
+
+/* ---------- Start ---------- */
+$('install').hidden = standalone || !/iPhone|iPad/.test(navigator.userAgent);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(e => console.error(e));
+home().then(async () => { const open = (await S.all('pages')).filter(p => !p.ocr).sort((a, b) => a.ord - b.ord); Ocr.add(open.map(p => p.id)); }).catch(fail);
