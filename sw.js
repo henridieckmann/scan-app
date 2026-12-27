@@ -1,4 +1,4 @@
-const V = 'scan-1', LIB = 'scan-lib-1';
+const V = 'scan-2', LIB = 'scan-lib-1';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'image.js', 'store.js', 'pdf.js', 'ocr.js', 'scan-worker.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-512.png'];
 const LIBS = ['vendor/tesseract.min.js', 'vendor/worker.min.js', 'vendor/deu.traineddata.gz', 'vendor/tesseract-core-simd-lstm.wasm.js', 'vendor/tesseract-core-relaxedsimd-lstm.wasm.js'];
 self.addEventListener('install', e => e.waitUntil((async () => {
