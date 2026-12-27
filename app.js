@@ -143,7 +143,7 @@ $('homeSelBar').onclick = async e => {
 $('new').onclick = async () => {
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   const now = Date.now();
-  const d = { id: uid(), name: unique('Scan ' + new Date().toLocaleDateString('de-DE'), shelf.docs.map(x => x.name)), changed: now, created: now, double: true, sideRot: 270, folder };
+  const d = { id: uid(), name: unique('Scan ' + new Date().toLocaleDateString('de-DE'), shelf.docs.map(x => x.name)), changed: now, created: now, double: wantDouble(), modeSet: true, sideRot: 270, folder };
   startCam(d).catch(fail);  // Kamera direkt beim Antippen starten
   await S.tx(s => { s.docs.put(d); }).catch(fail);
 };
@@ -189,10 +189,11 @@ $('docSelBar').onclick = e => {
 };
 $('docMore').onclick = async () => {
   if (sel) { sel = null; return drawDoc(); }
-  const a = await sheet(doc.name, '', [['sel', 'Seiten auswählen'], ['folder', 'In Ordner verschieben'], ['imp', 'Fotos importieren'], ['flip', 'Alle Seiten um 180° drehen'], ['orig', 'Originalfotos löschen (spart Platz)'], ['del', 'Scan löschen', 'red']]);
+  const a = await sheet(doc.name, '', [['sel', 'Seiten auswählen'], ['folder', 'In Ordner verschieben'], ['imp', 'Fotos importieren'], ['again', 'Alle Seiten neu aufbereiten'], ['flip', 'Alle Seiten um 180° drehen'], ['orig', 'Originalfotos löschen (spart Platz)'], ['del', 'Scan löschen', 'red']]);
   if (a === 'sel') { sel = new Set(); drawDoc(); }
   if (a === 'folder') { const to = await pickFolder(1, doc.folder).catch(fail); if (to !== undefined) { doc.folder = to; await saveDoc().catch(fail); await readShelf(); docInfo(); toast('Verschoben'); } }
   if (a === 'imp') importPhotos();
+  if (a === 'again') againAll().catch(fail);
   if (a === 'flip') flipAll().catch(fail);
   if (a === 'orig' && await sheet('Originalfotos löschen?', 'Danach lassen sich Zuschnitt und Drehung nicht mehr ändern. Die fertigen Seiten bleiben.', [['y', 'Löschen', 'red']])) {
     const shots = await S.all('shots', doc.id); await S.tx(s => { shots.forEach(x => s.blobs.delete('o:' + x.id)); }); toast('Originalfotos gelöscht');
@@ -266,12 +267,13 @@ function isBlur(v) {
   sharpLog.push(v); if (sharpLog.length > 40) sharpLog.shift(); return sharpLog.length > 6 && v < m * 0.5;
 }
 /* Eine Aufnahme verarbeiten und in einem Rutsch speichern */
-async function addShot(d, bitmap, ord, replaceShot) {
+async function addShot(d, bitmap, ord, replaceShot, skipSame) {
   const double = d.double, r = await process({ bitmap, double, sideRot: d.sideRot, doc: d.id }, [bitmap]), shot = uid();
+  if (skipSame && r.same > 0.36) return { recs: [], r }; // Automatik hat dieselbe Seite noch einmal erwischt
   const recs = r.pages.map((p, i) => ({ id: uid(), doc: d.id, shot, side: i, ord: ord + i, w: p.w, h: p.h, thumb: p.thumb, ocr: 0, edge: r.found, same: !replaceShot && r.same > 0.3, blur: isBlur(p.sharp) }));
   const old = replaceShot ? (await S.all('pages', d.id)).filter(p => p.shot === replaceShot) : [];
   await S.tx(s => {
-    s.shots.put({ id: shot, doc: d.id, quad: r.quad, cut: r.cut, rot: r.rot, double }); s.blobs.put(r.orig, 'o:' + shot);
+    s.shots.put({ id: shot, doc: d.id, quad: r.quad, cut: r.cut, rot: r.rot, double: r.double }); s.blobs.put(r.orig, 'o:' + shot);
     recs.forEach((p, i) => { s.pages.put(p); s.blobs.put(r.pages[i].jpg, 'p:' + p.id); });
     if (replaceShot) { old.forEach(p => rmPage(s, p.id)); s.shots.delete(replaceShot); s.blobs.delete('o:' + replaceShot); }
   });
@@ -282,16 +284,20 @@ async function addShot(d, bitmap, ord, replaceShot) {
 async function redoShot(id, change) {
   const [shot, orig] = await Promise.all([S.get('shots', id), S.get('blobs', 'o:' + id)]);
   if (!shot || !orig) { toast('Originalfoto wurde gelöscht'); return false; }
-  Object.assign(shot, change);
-  const r = await process({ orig, quad: shot.quad, cut: shot.cut, rot: shot.rot, double: shot.double });
-  const ids = []; shot.cut = r.cut;
+  const before = shot.double ? 2 : 1; Object.assign(shot, change);
+  const r = await process({ orig, quad: shot.quad, cut: shot.cut, rot: shot.rot, double: shot.double, sideRot: (doc && doc.id === shot.doc && doc.sideRot) || 270, force: !!shot.manual });
+  Object.assign(shot, { quad: r.quad, cut: r.cut, rot: r.rot, double: r.double }); const ids = [], gone = [];
   await S.tx(async s => {
     s.shots.put(shot);
-    for (const p of (await S.req(s.pages.index('doc').getAll(shot.doc))).filter(p => p.shot === id)) {
-      const n = r.pages[p.side]; if (!n) continue; ids.push(p.id);
-      Object.assign(p, { w: n.w, h: n.h, thumb: n.thumb, ocr: 0, tries: 0, edge: true, conf: null, words: 0 }); s.pages.put(p); s.blobs.put(n.jpg, 'p:' + p.id); s.blobs.delete('t:' + p.id);
-    }
+    const old = (await S.req(s.pages.index('doc').getAll(shot.doc))).filter(p => p.shot === id), base = Math.min(...old.map(p => p.ord - p.side)); if (!old.length) return;
+    old.filter(p => p.side >= r.pages.length).forEach(p => { if (r.pages.length === 1 && old.length === 1) { p.side = 0; return; } gone.push(p.id); rmPage(s, p.id); });
+    r.pages.forEach((n, side) => {
+      let p = old.find(x => x.side === side && !gone.includes(x.id));
+      if (!p) { if (before === r.pages.length) return; p = { id: uid(), doc: shot.doc, shot: id, side, ord: base + side }; } // gelöschte Hälften bleiben gelöscht
+      ids.push(p.id); Object.assign(p, { w: n.w, h: n.h, thumb: n.thumb, ocr: 0, tries: 0, edge: r.found, blur: false, conf: null, words: 0 }); s.pages.put(p); s.blobs.put(n.jpg, 'p:' + p.id); s.blobs.delete('t:' + p.id);
+    });
   });
+  Ocr.drop(gone);
   Ocr.add(ids, true); return true;
 }
 const turned = (s, deg) => ({ rot: (s.rot + deg) % 360, cut: s.double && s.cut ? 1 - s.cut : s.cut, manual: true });
@@ -299,6 +305,13 @@ async function flipAll() {
   const shots = await S.all('shots', doc.id); let n = 0;
   for (const x of shots) { toast(`Drehe ${++n}/${shots.length} …`); if (!await redoShot(x.id, turned(x, 180))) return; }
   doc.sideRot = (doc.sideRot + 180) % 360; await saveDoc(); await openDoc(doc.id); toast('Alle Seiten gedreht');
+}
+/* Alte Aufnahmen mit der aktuellen Bildverarbeitung neu rechnen; von Hand gesetzte Ecken bleiben */
+async function againAll() {
+  if (!await sheet('Alle Seiten neu aufbereiten?', 'Rand, Ausrichtung und Kontrast werden aus den Originalfotos neu berechnet.', [['1', 'Als Einzelseiten', 'primary'], ['2', 'Als Doppelseiten']]).then(v => (againAll.double = v === '2', v))) return;
+  const shots = await S.all('shots', doc.id); let n = 0;
+  for (const x of shots) { toast(`Seite ${++n}/${shots.length} …`); if (!await redoShot(x.id, { quad: x.handmade ? x.quad : null, rot: null, cut: null, double: againAll.double, manual: false })) return; }
+  await openDoc(doc.id); await renumber(); toast('Fertig');
 }
 function importPhotos() {
   const i = el('input', { type: 'file', accept: 'image/*', multiple: true });
@@ -324,7 +337,10 @@ let actx = null;
 function click() {
   try { const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = 1100; g.gain.setValueAtTime(0.12, actx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + 0.07); o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.08); } catch (_) {}
 }
+/* Einzelseite ist Standard, die letzte Wahl wird gemerkt */
+const wantDouble = () => localStorage.getItem('double') === '1';
 async function startCam(d, opt = {}) {
+  if (!d.modeSet && !opt.replace) { d.double = wantDouble(); d.modeSet = true; }
   doc = d; show('cam'); cam.on = true; cam.replace = opt.replace || null; cam.insert = !!opt.replace;
   try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (_) {}
   const opening = openStream();
@@ -345,7 +361,7 @@ async function openStream() {
     auto.reset(); clearInterval(cam.timer); cam.timer = setInterval(tick, 125); state('Buch ins Bild halten');
   } catch (e) { state(e.name === 'NotAllowedError' ? 'Kamera nicht erlaubt' : 'Kamera nicht verfügbar'); toast(e.name === 'NotAllowedError' ? 'Bitte Kamera erlauben: Einstellungen › Apps › Safari › Kamera' : 'Kamera: ' + e.message); }
 }
-function closeStream() { clearInterval(cam.timer); if (cam.stream) { cam.stream.getTracks().forEach(t => { t.onended = null; t.stop(); }); cam.stream = null; } $('video').srcObject = null; $('edge').firstElementChild.setAttribute('points', ''); }
+function closeStream() { clearInterval(cam.timer); if (cam.stream) { cam.stream.getTracks().forEach(t => { t.onended = null; t.stop(); }); cam.stream = null; } $('video').srcObject = null; $('edge').firstElementChild.setAttribute('points', ''); $('edge').lastElementChild.setAttribute('visibility', 'hidden'); }
 const lock = async () => { try { cam.wake = await navigator.wakeLock.request('screen'); } catch (_) {} };
 const state = t => { if ($('camState').textContent !== t) $('camState').textContent = t; };
 function setLast(buf) { const i = $('camLast').firstElementChild; i.hidden = !buf; if (buf) { if (i.src) URL.revokeObjectURL(i.src); i.src = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' })); } }
@@ -353,14 +369,14 @@ function drawModes() {
   for (const b of $('segMode').children) b.classList.toggle('on', (b.dataset.v === '2') === doc.double);
   $('camAuto').textContent = auto.on ? 'Automatik an' : 'Automatik aus'; $('camAuto').classList.toggle('on', auto.on);
 }
-$('segMode').onclick = e => { if (!e.target.dataset.v) return; doc.double = e.target.dataset.v === '2'; drawModes(); saveDoc().catch(fail); };
+$('segMode').onclick = e => { if (!e.target.dataset.v) return; doc.double = e.target.dataset.v === '2'; doc.modeSet = true; localStorage.setItem('double', doc.double ? '1' : '0'); drawModes(); auto.reset(); saveDoc().catch(fail); };
 $('camAuto').onclick = () => { auto.on = !auto.on; localStorage.setItem('auto', auto.on ? '1' : '0'); auto.reset(); drawModes(); };
 $('camLight').onclick = async () => { const on = !$('camLight').classList.contains('on'); try { await cam.stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: on }] }); $('camLight').classList.toggle('on', on); } catch (_) { toast('Licht geht mit dieser Kamera nicht'); } };
 
 /* Automatik: Blättern erkennen, dann warten, bis Bild und Buchrand ruhig sind */
 const GW = 48, GH = 27;
 const auto = {
-  on: localStorage.getItem('auto') !== '0', armed: true, prev: null, still: 0, moved: 0, quad: null, miss: 0, n: 0,
+  on: localStorage.getItem('auto') !== '0', armed: true, prev: null, still: 0, moved: 0, base: 1.5, quad: null, miss: 0, n: 0,
   reset() { this.armed = true; this.prev = null; this.still = -6; this.moved = 0; this.quad = null; this.miss = 0; }
 };
 function motion(px, w, h) {
@@ -381,41 +397,47 @@ function tick() {
     if (q && auto.quad && Math.max(...q.map((p, i) => Math.hypot(p[0] - auto.quad[i][0], p[1] - auto.quad[i][1]))) > 0.025) auto.still = Math.min(auto.still, 1);
     auto.quad = q; auto.miss = q ? 0 : auto.miss + 1; drawEdge(q, v);
   }
-  if (mv > 9) auto.moved++; else if (mv < 5) auto.moved = Math.max(0, auto.moved - 0.25);
+  /* Schwelle passt sich an die Ruhe der Hand an; bei hellem Tisch ist Blättern nur schwach zu sehen */
+  const turn = Math.max(4, Math.min(9, auto.base * 2.2 + 1.5));
+  if (mv > turn) auto.moved++; else { auto.moved = Math.max(0, auto.moved - 0.2); auto.base = auto.base * 0.92 + Math.min(mv, 5) * 0.08; }
   auto.still = mv < 5 ? auto.still + 1 : Math.min(auto.still, 0);
   if (!auto.armed && auto.moved >= 2) { auto.armed = true; auto.still = 0; }
   const wide = v.videoWidth > v.videoHeight, res = Math.max(v.videoWidth, v.videoHeight);
-  $('camInfo').textContent = doc.double && !wide && !(auto.quad && tall(auto.quad, v)) ? 'Tipp: iPhone quer halten, dann wird die Doppelseite schärfer' : res < 3000 ? `Kamera liefert nur ${v.videoWidth}×${v.videoHeight}` : '';
+  $('camInfo').textContent = doc.double && !wide ? 'Doppelseite: iPhone quer halten. Für eine Seite auf „Einzelseite“ stellen' : res < 3000 ? `Kamera liefert nur ${v.videoWidth}×${v.videoHeight}` : '';
   if (cam.busy > 2) return state('Einen Moment …');
   if (!auto.on) return state(auto.quad ? 'Bereit' : 'Kein Buchrand erkannt');
   if (!auto.armed) return state('Umblättern');
   if (!auto.quad) return state(auto.miss > 6 ? 'Kein Rand: Knopf drücken' : 'Buch ins Bild halten');
   if (auto.still < 5) return state('Ruhig halten');
-  auto.armed = false; auto.moved = 0; shoot();
+  auto.armed = false; auto.moved = 0; shoot(true);
 }
 const tall = (q, v) => Math.hypot((q[3][0] - q[0][0]) * v.videoWidth, (q[3][1] - q[0][1]) * v.videoHeight) > Math.hypot((q[1][0] - q[0][0]) * v.videoWidth, (q[1][1] - q[0][1]) * v.videoHeight);
 function drawEdge(q, v) {
-  const p = $('edge').firstElementChild; if (!q) return p.setAttribute('points', '');
+  const p = $('edge').firstElementChild, l = $('edge').lastElementChild; l.setAttribute('visibility', q && doc.double ? 'visible' : 'hidden'); if (!q) return p.setAttribute('points', '');
   const W = v.clientWidth, H = v.clientHeight, s = Math.min(W / v.videoWidth, H / v.videoHeight), w = v.videoWidth * s, h = v.videoHeight * s;
   p.setAttribute('points', q.map(c => `${(W - w) / 2 + c[0] * w},${(H - h) / 2 + c[1] * h}`).join(' '));
+  /* zeigt, wo die Doppelseite geteilt wird */
+  const t = tall(q, v), a = lerp(q[0], t ? q[3] : q[1], 0.5), b = lerp(t ? q[1] : q[3], q[2], 0.5);
+  for (const [k, c, o, z] of [['x1', a[0], (W - w) / 2, w], ['y1', a[1], (H - h) / 2, h], ['x2', b[0], (W - w) / 2, w], ['y2', b[1], (H - h) / 2, h]]) l.setAttribute(k, o + c * z);
 }
-async function shoot() {
+async function shoot(byAuto) {
   const v = $('video'); if (!v.videoWidth || cam.busy > 2) return;
-  cam.busy++; const d = { ...doc }, ord = cam.nextOrd, rep = cam.replace; cam.nextOrd += 10; cam.replace = null;
+  cam.busy++; const d = { ...doc }, ord = cam.nextOrd, rep = cam.replace; cam.nextOrd += 10; cam.replace = null; const guess = d.double ? 2 : 1;
   $('flash').classList.remove('go'); void $('flash').offsetWidth; $('flash').classList.add('go'); click();
-  cam.count += rep ? 0 : d.double ? 2 : 1; $('camCount').textContent = cam.count;
+  cam.count += rep ? 0 : guess; $('camCount').textContent = cam.count;
   auto.armed = false; auto.moved = 0;
   try {
     const bmp = await createImageBitmap(v);
-    const job = cam.chain = cam.chain.catch(() => {}).then(() => addShot(d, bmp, ord, rep));
-    const { recs, r } = await job; setLast(recs[recs.length - 1].thumb);
+    const job = cam.chain = cam.chain.catch(() => {}).then(() => addShot(d, bmp, ord, rep, byAuto === true && !rep));
+    const { recs, r } = await job; if (!recs.length) { cam.count -= guess; $('camCount').textContent = cam.count; return; }
+    if (!rep && recs.length !== guess) { cam.count += recs.length - guess; $('camCount').textContent = cam.count; } setLast(recs[recs.length - 1].thumb);
     if (screen === 'cam') {
       if (recs[0].same) toast('Diese Seite hast du wohl schon', 'Löschen', async () => { pages = await loadPages(d.id); await deletePages(recs.map(p => p.id)).catch(fail); cam.count = pages.length; $('camCount').textContent = cam.count; });
       else if (!r.found) toast('Buchrand nicht erkannt, ganzes Bild gespeichert');
       else if (recs.some(p => p.blur)) toast('Letzte Seite wirkt unscharf');
     }
     if (rep && cam.on) leaveCam();
-  } catch (e) { cam.count -= rep ? 0 : d.double ? 2 : 1; $('camCount').textContent = cam.count; if (rep) cam.replace = rep; auto.armed = true; fail(e); }
+  } catch (e) { cam.count -= rep ? 0 : guess; $('camCount').textContent = cam.count; if (rep) cam.replace = rep; auto.armed = true; fail(e); }
   finally { cam.busy--; }
 }
 $('shutter').onclick = () => shoot();
@@ -460,13 +482,13 @@ document.querySelector('.viewBar').onclick = async e => {
     }
   } catch (x) { fail(x); }
 };
-async function reView(id) { pages = await loadPages(doc.id); await openView(pages.findIndex(x => x.id === id)); }
+async function reView(id) { const i = at; pages = await loadPages(doc.id); const k = pages.findIndex(x => x.id === id); await openView(k < 0 ? i : k); }
 
 /* ---------- Zuschnitt von Hand ---------- */
 const cr = { shot: null, page: null, q: null, cut: null, url: null };
 async function openCrop(p) {
   const [shot, orig] = await Promise.all([S.get('shots', p.shot), S.get('blobs', 'o:' + p.shot)]); if (!orig) return toast('Originalfoto wurde gelöscht');
-  Object.assign(cr, { shot, page: p, q: shot.quad.map(c => c.slice()), cut: shot.cut }); show('crop');
+  Object.assign(cr, { shot, page: p, q: shot.quad.map(c => c.slice()), cut: shot.cut || 0.5 }); show('crop'); drawSeg();
   if (cr.url) URL.revokeObjectURL(cr.url); cr.url = URL.createObjectURL(new Blob([orig], { type: 'image/jpeg' }));
   const i = $('cropImg'); i.src = cr.url; await i.decode().catch(() => {}); drawCrop();
 }
@@ -480,6 +502,12 @@ function drawCrop() {
   cr.q.forEach((c, i) => { const p = P(c); o.push(ns('circle', { cx: p[0], cy: p[1], r: 19, 'data-i': i })); });
   $('cropSvg').replaceChildren(...o);
 }
+const drawSeg = () => { for (const b of $('segCrop').children) b.classList.toggle('on', (b.dataset.v === '2') === cr.shot.double); };
+$('segCrop').onclick = e => {
+  const v = e.target.dataset.v; if (!v || (v === '2') === cr.shot.double) return; cr.shot.double = v === '2'; cr.cut = 0.5;
+  const i = $('cropImg'), q = cr.q, t = Math.hypot((q[3][0] - q[0][0]) * i.naturalWidth, (q[3][1] - q[0][1]) * i.naturalHeight) > Math.hypot((q[1][0] - q[0][0]) * i.naturalWidth, (q[1][1] - q[0][1]) * i.naturalHeight);
+  cr.shot.rot = cr.shot.double && t ? doc.sideRot : 0; drawSeg(); drawCrop();
+};
 let drag = null;
 $('cropBox').onpointerdown = e => {
   const g = cropGeo(), r = $('cropBox').getBoundingClientRect(), x = (e.clientX - r.left - g.x) / g.w, y = (e.clientY - r.top - g.y) / g.h, t = cropTurn();
@@ -496,7 +524,7 @@ $('cropBox').onpointermove = e => {
 $('cropBox').onpointerup = $('cropBox').onpointercancel = () => { drag = null; };
 addEventListener('resize', () => { if (screen === 'crop') drawCrop(); });
 $('cropCancel').onclick = () => openView(at).catch(fail);
-$('cropOk').onclick = async () => { $('cropOk').disabled = true; try { await redoShot(cr.shot.id, { quad: cr.q, cut: cr.cut }); await reView(cr.page.id); } catch (e) { fail(e); } finally { $('cropOk').disabled = false; } };
+$('cropOk').onclick = async () => { $('cropOk').disabled = true; try { await redoShot(cr.shot.id, { quad: cr.q, cut: cr.cut, double: cr.shot.double, rot: cr.shot.rot, handmade: true, manual: true }); await reView(cr.page.id); } catch (e) { fail(e); } finally { $('cropOk').disabled = false; } };
 
 /* ---------- Export ---------- */
 async function exportDocs(docs, name) {

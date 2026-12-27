@@ -30,36 +30,35 @@ self.onmessage = async e => {
     src.close();
     const orig = j.bitmap ? await (await cv.convertToBlob({ type: 'image/jpeg', quality: 0.85 })).arrayBuffer() : null;
 
-    let quad = j.quad, found = true;
+    const px = cx.getImageData(0, 0, w, h).data; let quad = j.quad, found = true;
     if (!quad) {
-      quad = Img.detect(sx.getImageData(0, 0, sm.width, sm.height).data, sm.width, sm.height);
-      found = !!quad; quad = quad ? Img.pad(quad, 0.012) : FULL;
+      quad = Img.detect(sx.getImageData(0, 0, sm.width, sm.height).data, sm.width, sm.height); found = !!quad;
+      quad = quad ? Img.pad(Img.refine(px, w, h, quad), 0.002) : FULL;
     }
-    let rot = j.rot;
+    let rot = j.rot, double = j.double, cut = null, raw;
+    const flat = deg => Img.warp(px, w, h, [0, 1, 2, 3].map(i => quad[(i + 4 - deg / 90) % 4]), 4200);
+    const W = Math.hypot((quad[1][0] - quad[0][0]) * w, (quad[1][1] - quad[0][1]) * h), H = Math.hypot((quad[3][0] - quad[0][0]) * w, (quad[3][1] - quad[0][1]) * h);
     if (rot == null) {
-      /* Doppelseite steht hochkant im Bild: Handy wurde quer gehalten, Ansicht blieb hochkant */
-      const W = Math.hypot((quad[1][0] - quad[0][0]) * w, (quad[1][1] - quad[0][1]) * h), H = Math.hypot((quad[3][0] - quad[0][0]) * w, (quad[3][1] - quad[0][1]) * h);
-      rot = j.double && H > W ? j.sideRot : 0;
-    }
-    const s = rot / 90, turned = [0, 1, 2, 3].map(i => quad[(i + 4 - s) % 4]);
-    let raw = Img.warp(cx.getImageData(0, 0, w, h).data, w, h, turned, 4200);
+      /* Hochkant im Bild: nur dann eine quer liegende Doppelseite, wenn wirklich ein Buchfalz zu sehen ist */
+      rot = double && H > W ? j.sideRot : 0; raw = flat(rot);
+      if (rot && !j.force && !Img.gutter(raw).sure) { double = false; rot = 0; raw = flat(0); }
+    } else raw = flat(rot);
     cv.width = cv.height = 8;
-    let cut = null, parts;
-    if (j.double) cut = j.cut || Img.gutter(raw);
+    let parts; if (double) cut = j.cut || Img.gutter(raw).cut;
     const good = Img.enhance(raw); raw = null;
-    if (j.double) { const x = Math.round(good.w * cut); parts = [Img.crop(good, 0, x), Img.crop(good, x, good.w)]; } else parts = [good];
+    if (double) { const x = Math.round(good.w * cut); parts = [Img.crop(good, 0, x), Img.crop(good, x, good.w)]; } else parts = [good];
     const pages = [], sigs = [];
     for (const p of parts) {
       Img.cleanBorder(p);
       sigs.push(Img.signature(p));
-      pages.push({ w: p.w, h: p.h, sharp: Img.sharpness(p), jpg: await jpeg(p, 0, 0.72), thumb: await jpeg(p, 220, 0.7) });
+      pages.push({ w: p.w, h: p.h, sharp: Img.sharpness(p), jpg: await jpeg(p, 0, 0.78), thumb: await jpeg(p, 220, 0.7) });
     }
     let same = 0;
     if (j.bitmap) {
       if (lastSig && lastSig.doc === j.doc && lastSig.s.length === sigs.length) same = Math.max(...sigs.map((x, i) => Img.similarity(x, lastSig.s[i])));
       lastSig = { doc: j.doc, s: sigs };
     }
-    self.postMessage({ id: j.id, ok: true, orig, quad, cut, rot, found, same, w, h, pages }, [orig, ...pages.flatMap(p => [p.jpg, p.thumb])].filter(Boolean));
+    self.postMessage({ id: j.id, ok: true, orig, quad, cut, rot, double, found, same, w, h, pages }, [orig, ...pages.flatMap(p => [p.jpg, p.thumb])].filter(Boolean));
   } catch (err) {
     self.postMessage({ id: j.id, ok: false, error: String(err && err.message || err) });
   }

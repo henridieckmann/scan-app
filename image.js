@@ -43,8 +43,8 @@
     return s.slice(k).concat(s.slice(0, k));
   }
 
-  /* Papier suchen: hell und wenig farbig. Ergebnis: 4 Ecken in 0..1 oder null */
-  function detect(rgba, w, h) {
+  /* Bild vorbereiten: Schrift zudecken, damit nur Papierkanten übrig bleiben */
+  function closed(rgba, w, h) {
     const n = w * h, m = new Float32Array(n);
     for (let i = 0, j = 0; i < n; i++, j += 4) m[i] = Math.min(rgba[j], rgba[j + 1], rgba[j + 2]);
     /* Schrift schließen: lokales Maximum, danach Minimum (Closing) */
@@ -62,7 +62,11 @@
       }
       return o;
     };
-    const f = morph(morph(boxBlur(m, w, h, 1), 3, true), 3, false);
+    return morph(morph(boxBlur(m, w, h, 1), 3, true), 3, false);
+  }
+  /* Weg 1: helles Papier auf dunklerem Grund. Ergebnis: Viereck in Pixeln oder null */
+  function byBrightness(f, w, h) {
+    const n = w * h;
     const hist = new Float64Array(256); let sum = 0;
     for (let i = 0; i < n; i++) { const v = f[i] | 0; hist[v]++; sum += v; }
     let wb = 0, sb = 0, best = -1, lo = 0, hi = 0;
@@ -117,7 +121,108 @@
     }
     qA /= 2;
     if (!q || qA < n * 0.18 || bestA / hA < 0.72 || qA / hA < 0.82) return null;
-    return order(q).map(p => [p[0] / w, p[1] / h]);
+    return order(q);
+  }
+
+  /* Kantenlinien suchen (Hough), getrennt nach waagerecht und senkrecht, bis 22 Grad schräg */
+  function lines(f, w, h, vert) {
+    const W = vert ? h : w, H = vert ? w : h, at = vert ? (x, y) => f[x * w + y] : (x, y) => f[y * w + x];
+    const A = 23, acc = new Float32Array(A * (H + 200)), out = [];
+    for (let y = 2; y < H - 2; y++) for (let x = 2; x < W - 2; x++) {
+      const gy = at(x, y + 2) - at(x, y - 2), ay = Math.abs(gy); if (ay < 5) continue;
+      const gx = at(x + 2, y) - at(x - 2, y); if (Math.abs(gx) > ay * 0.6) continue;
+      const slope = -gx / gy, k = Math.round(Math.atan(slope) * 57.3 / 2) + 11, v = Math.min(ay, 24);
+      for (let a = Math.max(0, k - 3); a <= Math.min(A - 1, k + 3); a++) { const c = Math.round(y - Math.tan((a - 11) * 2 / 57.3) * (x - W / 2)) + 100; if (c >= 0 && c < H + 200) acc[a * (H + 200) + c] += v; }
+    }
+    for (let i = 0; i < 9; i++) {
+      let b = 0, k = -1; for (let j = 0; j < acc.length; j++) if (acc[j] > b) { b = acc[j]; k = j; }
+      if (k < 0 || b < W * 1.2) break;
+      const a = (k / (H + 200)) | 0, c = k % (H + 200); out.push({ m: Math.tan((a - 11) * 2 / 57.3), c: c - 100 });
+      for (let da = -3; da <= 3; da++) for (let dc = -6; dc <= 6; dc++) { const p = a + da, q = c + dc; if (p >= 0 && p < A && q >= 0 && q < H + 200) acc[p * (H + 200) + q] = 0; }
+    }
+    out.push({ m: 0, c: 0, edge: true }, { m: 0, c: H - 1, edge: true }); return out;
+  }
+  /* Wie gut liegt eine Seite des Vierecks auf einer echten Papierkante? 0..1 */
+  function support(f, w, h, a, b, cx, cy) {
+    const L = dist(a, b) || 1; let nx = -(b[1] - a[1]) / L, ny = (b[0] - a[0]) / L;
+    if ((cx - a[0]) * nx + (cy - a[1]) * ny < 0) { nx = -nx; ny = -ny; }
+    const px = (x, y) => f[Math.max(0, Math.min(h - 1, Math.round(y))) * w + Math.max(0, Math.min(w - 1, Math.round(x)))];
+    let s = 0, rim = 0; const N = 28;
+    for (let i = 1; i < N; i++) {
+      const x = a[0] + (b[0] - a[0]) * i / N, y = a[1] + (b[1] - a[1]) * i / N;
+      if (x < 3 || y < 3 || x > w - 4 || y > h - 4) { rim++; s += 0.35; continue; }
+      let best = 0;
+      for (let o = -2; o <= 2; o++) { const d = px(x + nx * (o + 2.5), y + ny * (o + 2.5)) - px(x + nx * (o - 2.5), y + ny * (o - 2.5)), v = d > 0 ? Math.min(1, d / 11) : Math.min(1, -d / 11) * 0.7; if (v > best) best = v; }
+      s += best;
+    }
+    return s / (N - 1);
+  }
+  function rate(f, w, h, q) {
+    const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4, ar = polyArea(q) / (w * h);
+    if (ar < 0.13 || ar > 0.985 || Math.abs(cx / w - 0.5) > 0.27 || Math.abs(cy / h - 0.5) > 0.27) return 0;
+    let sum = 0, min = 1; for (let i = 0; i < 4; i++) { const s = support(f, w, h, q[i], q[(i + 1) % 4], cx, cy); sum += s; if (s < min) min = s; }
+    return min < 0.3 ? 0 : (sum / 4 * 0.6 + min * 0.4) * (0.6 + 0.4 * Math.sqrt(ar));
+  }
+  /* Beide Wege vergleichen, das am besten belegte Viereck gewinnt. Ergebnis: Ecken in 0..1 oder null */
+  function detect(rgba, w, h) {
+    const f = closed(rgba, w, h), b = byBrightness(f, w, h); let best = b, bv = b ? rate(f, w, h, b) + 0.06 : 0;
+    const H = lines(f, w, h, false), V = lines(f, w, h, true);
+    const meet = (l, v) => { const y = (l.c + l.m * (v.c - v.m * h / 2 - w / 2)) / (1 - l.m * v.m); return [v.c + v.m * (y - h / 2), y]; };
+    for (const t of H) for (const u of H) {
+      if (u.c - t.c < h * 0.25) continue;
+      for (const l of V) for (const r of V) {
+        if (r.c - l.c < w * 0.25) continue;
+        const q = [meet(t, l), meet(t, r), meet(u, r), meet(u, l)];
+        if (q.some(p => p[0] < -4 || p[1] < -4 || p[0] > w + 3 || p[1] > h + 3)) continue;
+        const v = rate(f, w, h, q); if (v > bv) { bv = v; best = q; }
+      }
+    }
+    if (!best || bv < 0.4) return null;
+    const k = v => Math.max(0, Math.min(1, v)); return order(best).map(p => [k(p[0] / w), k(p[1] / h)]);
+  }
+
+  /* Kanten im großen Foto nachmessen: quer zu jeder Seite den stärksten Sprung suchen und eine Gerade durchlegen */
+  function refine(rgba, w, h, quadNorm) {
+    const q = quadNorm.map(p => [p[0] * w, p[1] * h]), c = [0, 0]; q.forEach(p => { c[0] += p[0] / 4; c[1] += p[1] / 4; });
+    const R = Math.round(Math.max(w, h) / 60), S = 3, L = [];
+    const px = (x, y) => { const i = ((y | 0) * w + (x | 0)) * 4; return Math.min(rgba[i], rgba[i + 1], rgba[i + 2]); };
+    for (let i = 0; i < 4; i++) {
+      const a = q[i], b = q[(i + 1) % 4], len = dist(a, b) || 1, tx = (b[0] - a[0]) / len, ty = (b[1] - a[1]) / len; let nx = -ty, ny = tx;
+      if ((c[0] - a[0]) * nx + (c[1] - a[1]) * ny < 0) { nx = -nx; ny = -ny; }
+      let P = [];
+      for (let k = 0; k < 60; k++) {
+        const u = len * (0.06 + 0.88 * k / 59), v = [];
+        for (let o = -R - 5 * S; o <= R + 5 * S; o += S) {
+          let t = 0, n = 0; for (let j = -6; j <= 6; j += 3) { const x = a[0] + tx * (u + j) + nx * o, y = a[1] + ty * (u + j) + ny * o; if (x >= 0 && y >= 0 && x < w && y < h) { t += px(x, y); n++; } }
+          v.push(n ? t / n : null);
+        }
+        let best = 7, at = null;
+        for (let m = 5; m < v.length - 5; m++) {
+          let I = 0, O = 0, ok = true; for (let j = 1; j <= 4; j++) { if (v[m + j] == null || v[m - j] == null) { ok = false; break; } I += v[m + j]; O += v[m - j]; }
+          if (!ok) continue; const d = (I - O) / 4, sc = d > 0 ? d : -d * 0.6; if (sc > best) { best = sc; at = -R - 5 * S + m * S; }
+        }
+        if (at != null) P.push([u, at]);
+      }
+      let m = 0, y0 = 0;
+      if (P.length >= 18) {
+        /* robuste Gerade: Paar mit den meisten Treffern, danach Ausgleich */
+        let bn = 0, set = [];
+        for (let x = 0; x < P.length; x += 2) for (let y = x + 12; y < P.length; y += 2) {
+          const mm = (P[y][1] - P[x][1]) / (P[y][0] - P[x][0]), t = P.filter(p => Math.abs(p[1] - P[x][1] - mm * (p[0] - P[x][0])) < 7); if (t.length > bn) { bn = t.length; set = t; }
+        }
+        if (bn >= 14) {
+          const n = set.length, mx = set.reduce((t, p) => t + p[0], 0) / n, my = set.reduce((t, p) => t + p[1], 0) / n;
+          let sxy = 0, sxx = 0; set.forEach(p => { sxy += (p[0] - mx) * (p[1] - my); sxx += (p[0] - mx) ** 2; }); m = sxy / (sxx || 1); y0 = my - m * mx;
+        }
+      }
+      L.push([[a[0] + nx * y0, a[1] + ny * y0], [b[0] + nx * (y0 + m * len), b[1] + ny * (y0 + m * len)]]);
+    }
+    const out = L.map((l, i) => {
+      const [p, r] = L[(i + 3) % 4], [s, t] = l, d1 = [r[0] - p[0], r[1] - p[1]], d2 = [t[0] - s[0], t[1] - s[1]], den = d1[0] * d2[1] - d1[1] * d2[0];
+      if (Math.abs(den) < 1e-6) return q[i];
+      const k = ((s[0] - p[0]) * d2[1] - (s[1] - p[1]) * d2[0]) / den, x = [p[0] + d1[0] * k, p[1] + d1[1] * k]; return dist(x, q[i]) < R * 2.2 ? x : q[i];
+    });
+    return out.map(p => [Math.min(1, Math.max(0, p[0] / w)), Math.min(1, Math.max(0, p[1] / h))]);
   }
 
   /* Viereck leicht nach außen schieben, damit gewölbte Ränder nicht abgeschnitten werden */
@@ -174,25 +279,53 @@
     for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
       const v = [];
       for (let j = Math.max(0, y - R); j <= Math.min(bh - 1, y + R); j++) for (let i = Math.max(0, x - R); i <= Math.min(bw - 1, x + R); i++) v.push(bg[j * bw + i]);
-      v.sort((a, b) => a - b); dil[y * bw + x] = v[(v.length * 0.7) | 0];
+      v.sort((a, b) => a - b); dil[y * bw + x] = v[(v.length * 0.5) | 0];
     }
     const med = Float32Array.from(dil).sort()[(dil.length * 0.6) | 0];
     for (let i = 0; i < dil.length; i++) dil[i] = Math.max(dil[i], med * 0.42, 24);
     bg = boxBlur(dil, bw, bh, 1);
-    const lut = new Uint8Array(1025);
-    for (let i = 0; i <= 1024; i++) { let t = (i / 800 - 0.40) / (0.86 - 0.40); t = t < 0 ? 0 : t > 1 ? 1 : t; lut[i] = 255 * (t * t * (3 - 2 * t) * 0.6 + t * 0.4); }
-    const out = new Uint8Array(w * h), ix = new Int32Array(w), fx = new Float32Array(w);
-    for (let x = 0; x < w; x++) { const u = Math.min(bw - 1.001, Math.max(0, (x + 0.5) / B - 0.5)); ix[x] = u | 0; fx[x] = u - ix[x]; }
-    const row = new Float32Array(bw + 1);
-    for (let y = 0; y < h; y++) {
-      const v = Math.min(bh - 1.001, Math.max(0, (y + 0.5) / B - 0.5)), iy = v | 0, fy = v - iy;
-      for (let i = 0; i < bw; i++) row[i] = bg[iy * bw + i] * (1 - fy) + bg[Math.min(bh - 1, iy + 1) * bw + i] * fy;
-      row[bw] = row[bw - 1];
-      for (let x = 0, o = y * w; x < w; x++, o++) {
-        const b = row[ix[x]] * (1 - fx[x]) + row[ix[x] + 1] * fx[x], r = d[o] * 800 / b;
-        out[o] = lut[r > 1024 ? 1024 : r | 0];
+    /* Bild auf Papierweiß = 200 normieren */
+    const at = (map, fn) => {
+      const row = new Float32Array(bw + 1);
+      for (let y = 0; y < h; y++) {
+        const v = Math.min(bh - 1.001, Math.max(0, (y + 0.5) / B - 0.5)), iy = v | 0, fy = v - iy;
+        for (let i = 0; i < bw; i++) row[i] = map[iy * bw + i] * (1 - fy) + map[Math.min(bh - 1, iy + 1) * bw + i] * fy;
+        row[bw] = row[bw - 1]; fn(y, row, Math.min(bh - 1, (y / B) | 0) * bw);
       }
+    };
+    const ix = new Int32Array(w), fx = new Float32Array(w), n = new Uint8Array(w * h);
+    for (let x = 0; x < w; x++) { const u = Math.min(bw - 1.001, Math.max(0, (x + 0.5) / B - 0.5)); ix[x] = u | 0; fx[x] = u - ix[x]; }
+    at(bg, (y, row) => { for (let x = 0, o = y * w; x < w; x++, o++) { const v = d[o] * 200 / (row[ix[x]] * (1 - fx[x]) + row[ix[x] + 1] * fx[x]); n[o] = v > 255 ? 255 : v; } });
+    /* Dunkelheit gegenüber dem Papier, leicht nachgeschärft */
+    const k = new Uint8Array(w * h); let ns = 0, nc = 0;
+    for (let y = 1; y < h - 1; y++) for (let x = 1, o = y * w + 1; x < w - 1; x++, o++) {
+      const m = (n[o - w - 1] + n[o - w] + n[o - w + 1] + n[o - 1] + n[o] + n[o + 1] + n[o + w - 1] + n[o + w] + n[o + w + 1]) / 9, e = n[o] - m, v = 200 - (m + e * (m > 193 ? 0.2 : 1.8)); // reines Papier nicht schärfen, sonst rauscht es
+      k[o] = v < 0 ? 0 : v > 200 ? 200 : v;
+      if (m > 192 && (o & 7) === 0) { ns += Math.abs(e); nc++; }
     }
+    /* Wie dunkel ist die Schrift hier? Blasser Druck wird so genauso schwarz wie kräftiger */
+    let ink = new Float32Array(bw * bh);
+    for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+      hist.fill(0); let c = 0; const x1 = Math.min(w, bx * B + B), y1 = Math.min(h, by * B + B);
+      for (let y = by * B; y < y1; y++) for (let x = bx * B; x < x1; x += 2) { hist[k[y * w + x]]++; c++; }
+      let t = c * 0.05, v = 200; while (v > 0 && (t -= hist[v]) > 0) v--; ink[by * bw + bx] = v;
+    }
+    const top = Float32Array.from(ink).sort()[(ink.length * 0.97) | 0], noise = nc ? ns / nc : 1, big = new Float32Array(bw * bh);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      let v = 0; for (let j = Math.max(0, y - 2); j <= Math.min(bh - 1, y + 2); j++) for (let i = Math.max(0, x - 2); i <= Math.min(bw - 1, x + 2); i++) if (ink[j * bw + i] > v) v = ink[j * bw + i];
+      big[y * bw + x] = Math.max(v, top * 0.3, 36);
+    }
+    ink = boxBlur(big, bw, bh, 1);
+    const lo = Math.max(11, Math.min(26, noise * 5)), out = new Uint8Array(w * h);
+    /* Im dunklen Falz rauscht es stärker, dort später als Schrift werten */
+    const los = Float32Array.from(bg, b => Math.min(70, lo * Math.min(3.2, Math.max(1, (med / b) ** 1.5))));
+    at(ink, (y, row, r0) => {
+      for (let x = 0, o = y * w; x < w; x++, o++) {
+        const v = (row[ix[x]] * (1 - fx[x]) + row[ix[x] + 1] * fx[x]) * 0.56, lo = los[r0 + Math.min(bw - 1, (x / B) | 0)], hi = v < lo + 12 ? lo + 12 : v;
+        let t = (k[o] - lo) / (hi - lo); t = t < 0 ? 0 : t > 1 ? 1 : t; const g = 255 * (1 - t * t * (3 - 2 * t)) | 0; out[o] = g > 250 ? 255 : g;
+      }
+    });
+    for (let x = 0; x < w; x++) out[x] = out[(h - 1) * w + x] = 255; for (let y = 0; y < h; y++) out[y * w] = out[y * w + w - 1] = 255;
     return { d: out, w, h };
   }
 
@@ -210,7 +343,7 @@
       if (v < bv) { bv = v; best = c; }
     }
     const ref = Array.from(col.slice(50, 150)).sort((a, b) => a - b)[60];
-    return ref - bv < ref * 0.035 ? 0.5 : (best + 0.5) / N;
+    const sure = ref - bv >= ref * 0.035; return { cut: sure ? (best + 0.5) / N : 0.5, sure };
   }
 
   function crop(img, x0, x1) {
@@ -221,9 +354,10 @@
 
   /* Dunkle Reste vom Tisch am Rand weiß machen (nur ein schmaler Streifen, nur was am Rand hängt) */
   function cleanBorder(img) {
-    const { d, w, h } = img, B = Math.round(Math.min(w, h) * 0.035), st = [];
+    const { d, w, h } = img, B = Math.round(Math.min(w, h) * 0.045), st = [], E = Math.round(Math.min(w, h) * 0.006);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { if (y >= E && y < h - E && x === E) x = w - E; d[y * w + x] = 254; }
     const inB = (x, y) => x < B || y < B || x >= w - B || y >= h - B;
-    const go = (x, y) => { const p = y * w + x; if (d[p] < 215 && inB(x, y)) { d[p] = 255; st.push(p); } };
+    const go = (x, y) => { const p = y * w + x; if ((d[p] < 215 || d[p] === 254) && inB(x, y)) { d[p] = 255; st.push(p); } };
     for (let x = 0; x < w; x++) { go(x, 0); go(x, h - 1); }
     for (let y = 0; y < h; y++) { go(0, y); go(w - 1, y); }
     while (st.length) {
@@ -269,5 +403,5 @@
     return best;
   }
 
-  g.Img = { detect, pad, warp, enhance, gutter, crop, cleanBorder, sharpness, signature, similarity, boxBlur };
+  g.Img = { detect, refine, pad, warp, enhance, gutter, crop, cleanBorder, sharpness, signature, similarity, boxBlur };
 })(typeof self !== 'undefined' ? self : globalThis);

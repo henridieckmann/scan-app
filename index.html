@@ -39,11 +39,11 @@
 
 <section id="cam" class="screen dark" hidden>
   <video id="video" playsinline muted autoplay></video>
-  <svg id="edge"><polygon points=""></polygon></svg>
+  <svg id="edge"><polygon points=""></polygon><line></line></svg>
   <div id="flash"></div>
   <div class="camTop"><button id="camDone" class="pill">Fertig</button><span id="camState" class="pill">Kamera startet …</span><button id="camLight" class="pill" hidden>Licht</button></div>
   <div class="camBottom">
-    <div class="modes"><div class="seg" id="segMode"><button data-v="2">Doppelseite</button><button data-v="1">Einzelseite</button></div><button id="camAuto" class="pill"></button></div>
+    <div class="modes"><div class="seg" id="segMode"><button data-v="1">Einzelseite</button><button data-v="2">Doppelseite</button></div><button id="camAuto" class="pill"></button></div>
     <div class="shoot"><button id="camLast" aria-label="Letzte Seite ansehen"><img alt="" hidden></button><button id="shutter" aria-label="Aufnehmen"></button><span id="camCount">0</span></div>
     <p id="camInfo"></p>
   </div>
@@ -56,7 +56,7 @@
 </section>
 
 <section id="crop" class="screen dark" hidden>
-  <div class="camTop"><button id="cropCancel" class="pill">Abbrechen</button><span class="pill">Ecken ziehen</span><button id="cropOk" class="pill on">Übernehmen</button></div>
+  <div class="camTop"><button id="cropCancel" class="pill">Abbrechen</button><div class="seg" id="segCrop"><button data-v="1">1 Seite</button><button data-v="2">2 Seiten</button></div><button id="cropOk" class="pill on">Übernehmen</button></div>
   <div id="cropBox"><img id="cropImg" alt=""><svg id="cropSvg"></svg></div>
 </section>
 
