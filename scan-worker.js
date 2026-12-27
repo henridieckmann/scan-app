@@ -32,7 +32,7 @@ self.onmessage = async e => {
 
     const px = cx.getImageData(0, 0, w, h).data; let quad = j.quad, found = true;
     if (!quad) {
-      quad = Img.detect(sx.getImageData(0, 0, sm.width, sm.height).data, sm.width, sm.height); found = !!quad;
+      quad = Img.detect(sx.getImageData(0, 0, sm.width, sm.height).data, sm.width, sm.height, { single: !j.double, hint: j.hint }); found = !!quad;
       quad = quad ? Img.pad(Img.refine(px, w, h, quad), 0.002) : FULL;
     }
     let rot = j.rot, double = j.double, cut = null, raw;
@@ -41,7 +41,7 @@ self.onmessage = async e => {
     if (rot == null) {
       /* Hochkant im Bild: nur dann eine quer liegende Doppelseite, wenn wirklich ein Buchfalz zu sehen ist */
       rot = double && H > W ? j.sideRot : 0; raw = flat(rot);
-      if (rot && !j.force && !Img.gutter(raw).sure) { double = false; rot = 0; raw = flat(0); }
+      if (rot && !j.force) { const up = flat(0); if (Img.upright(up) > 1.15 || !Img.gutter(raw).sure) { double = false; rot = 0; raw = up; } }
     } else raw = flat(rot);
     cv.width = cv.height = 8;
     let parts; if (double) cut = j.cut || Img.gutter(raw).cut;
@@ -49,7 +49,7 @@ self.onmessage = async e => {
     if (double) { const x = Math.round(good.w * cut); parts = [Img.crop(good, 0, x), Img.crop(good, x, good.w)]; } else parts = [good];
     const pages = [], sigs = [];
     for (const p of parts) {
-      Img.cleanBorder(p);
+      Img.cleanBlobs(p); Img.cleanBorder(p);
       sigs.push(Img.signature(p));
       pages.push({ w: p.w, h: p.h, sharp: Img.sharpness(p), jpg: await jpeg(p, 0, 0.78), thumb: await jpeg(p, 220, 0.7) });
     }

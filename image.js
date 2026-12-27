@@ -20,6 +20,14 @@
     return out;
   }
 
+  /* Kleiner schneller 3x3-Weichzeichner für die Vorschau */
+  function soft(m, w, h) {
+    const t = m.slice(), o = m.slice();
+    for (let y = 0; y < h; y++) for (let p = y * w + 1, e = y * w + w - 1; p < e; p++) t[p] = (m[p - 1] + m[p] + m[p + 1]) / 3;
+    for (let p = w, e = (h - 1) * w; p < e; p++) o[p] = (t[p - w] + t[p] + t[p + w]) / 3;
+    return o;
+  }
+
   function hull(pts) {
     pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     const half = list => {
@@ -62,7 +70,7 @@
       }
       return o;
     };
-    return morph(morph(boxBlur(m, w, h, 1), 3, true), 3, false);
+    const s = soft(m, w, h), f = morph(morph(s, 3, true), 3, false); f.ink = s; for (let i = 0; i < n; i++) s[i] = f[i] - s[i]; return f; // ink: was zugedeckt wurde, also Schrift und dünne Linien
   }
   /* Weg 1: helles Papier auf dunklerem Grund. Ergebnis: Viereck in Pixeln oder null */
   function byBrightness(f, w, h) {
@@ -126,59 +134,92 @@
 
   /* Kantenlinien suchen (Hough), getrennt nach waagerecht und senkrecht, bis 22 Grad schräg */
   function lines(f, w, h, vert) {
-    const W = vert ? h : w, H = vert ? w : h, at = vert ? (x, y) => f[x * w + y] : (x, y) => f[y * w + x];
-    const A = 23, acc = new Float32Array(A * (H + 200)), out = [];
+    const W = vert ? h : w, H = vert ? w : h, dx = vert ? w : 1, dy = vert ? 1 : w;
+    const A = 23, Z = H + 200, acc = new Float32Array(A * Z), out = [], tan = Array.from({ length: A }, (_, a) => Math.tan((a - 11) * 2 / 57.3));
     for (let y = 2; y < H - 2; y++) for (let x = 2; x < W - 2; x++) {
-      const gy = at(x, y + 2) - at(x, y - 2), ay = Math.abs(gy); if (ay < 5) continue;
-      const gx = at(x + 2, y) - at(x - 2, y); if (Math.abs(gx) > ay * 0.6) continue;
-      const slope = -gx / gy, k = Math.round(Math.atan(slope) * 57.3 / 2) + 11, v = Math.min(ay, 24);
-      for (let a = Math.max(0, k - 3); a <= Math.min(A - 1, k + 3); a++) { const c = Math.round(y - Math.tan((a - 11) * 2 / 57.3) * (x - W / 2)) + 100; if (c >= 0 && c < H + 200) acc[a * (H + 200) + c] += v; }
+      const p = y * dy + x * dx, gy = f[p + 2 * dy] - f[p - 2 * dy], ay = Math.abs(gy); if (ay < 5) continue;
+      const gx = f[p + 2 * dx] - f[p - 2 * dx]; if (Math.abs(gx) > ay * 0.6) continue;
+      const k = Math.round(Math.atan(-gx / gy) * 57.3 / 2) + 11, v = Math.min(ay, P.cap);
+      for (let a = Math.max(0, k - 3); a <= Math.min(A - 1, k + 3); a++) { const c = Math.round(y - tan[a] * (x - W / 2)) + 100; if (c >= 0 && c < Z) acc[a * Z + c] += v; }
     }
-    for (let i = 0; i < 9; i++) {
+    for (let i = 0; i < P.nl; i++) {
       let b = 0, k = -1; for (let j = 0; j < acc.length; j++) if (acc[j] > b) { b = acc[j]; k = j; }
-      if (k < 0 || b < W * 1.2) break;
-      const a = (k / (H + 200)) | 0, c = k % (H + 200); out.push({ m: Math.tan((a - 11) * 2 / 57.3), c: c - 100 });
-      for (let da = -3; da <= 3; da++) for (let dc = -6; dc <= 6; dc++) { const p = a + da, q = c + dc; if (p >= 0 && p < A && q >= 0 && q < H + 200) acc[p * (H + 200) + q] = 0; }
+      if (k < 0 || b < W * P.votes) break;
+      const a = (k / Z) | 0, c = k % Z; out.push({ m: tan[a], c: c - 100 });
+      for (let da = -3; da <= 3; da++) for (let dc = -4; dc <= 4; dc++) { const p = a + da, q = c + dc; if (p >= 0 && p < A && q >= 0 && q < Z) acc[p * Z + q] = 0; }
     }
-    out.push({ m: 0, c: 0, edge: true }, { m: 0, c: H - 1, edge: true }); return out;
+    out.push({ m: 0, c: 1, edge: true }, { m: 0, c: H - 2, edge: true }); return out;
   }
-  /* Wie gut liegt eine Seite des Vierecks auf einer echten Papierkante? 0..1 */
-  function support(f, w, h, a, b, cx, cy) {
-    const L = dist(a, b) || 1; let nx = -(b[1] - a[1]) / L, ny = (b[0] - a[0]) / L;
-    if ((cx - a[0]) * nx + (cy - a[1]) * ny < 0) { nx = -nx; ny = -ny; }
-    const px = (x, y) => f[Math.max(0, Math.min(h - 1, Math.round(y))) * w + Math.max(0, Math.min(w - 1, Math.round(x)))];
-    let s = 0, rim = 0; const N = 28;
-    for (let i = 1; i < N; i++) {
-      const x = a[0] + (b[0] - a[0]) * i / N, y = a[1] + (b[1] - a[1]) * i / N;
-      if (x < 3 || y < 3 || x > w - 4 || y > h - 4) { rim++; s += 0.35; continue; }
-      let best = 0;
-      for (let o = -2; o <= 2; o++) { const d = px(x + nx * (o + 2.5), y + ny * (o + 2.5)) - px(x + nx * (o - 2.5), y + ny * (o - 2.5)), v = d > 0 ? Math.min(1, d / 11) : Math.min(1, -d / 11) * 0.7; if (v > best) best = v; }
-      s += best;
+  /* Abgestimmt mit test/tune_book.js */
+  const P = { cap: 24, nl: 12, votes: 1.0, jump: 18.5, neg: 0.63, rim: 0.31, mar: 0.42, min: 0.03, area: 0.5, asp: 0.73, dark: 0.32, ink: 0.13, out: 0.2, pow: 0.68, ok: 0.413 };
+  /* Belege entlang einer Linie als laufende Summen: s = echter Helligkeitssprung, m = innen leeres Papier.
+     Damit kostet die Bewertung eines Vierecks fast nichts, und eine Kante zählt nur, wenn sie über die ganze Seite geht. */
+  function evidence(f, w, h, l, vert, side, white) {
+    const W = vert ? h : w, H = vert ? w : h, dx = vert ? w : 1, dy = vert ? 1 : w, S = new Float32Array(W + 1), M = new Float32Array(W + 1), K = new Float32Array(W + 1), R = 4;
+    const v = (x, y) => f[Math.max(0, Math.min(H - 1, y)) * dy + x * dx];
+    for (let x = 0; x < W; x++) {
+      const y = Math.round(l.c + l.m * (x - W / 2)); let e = 0, at = 0;
+      if (l.edge) e = P.rim;
+      else for (let o = -R; o <= R; o++) {
+        const d = v(x, y + side * (o + 3)) - v(x, y + side * (o - 2)), g = Math.min(1, Math.abs(d) / P.jump) ** P.pow * (d > 0 ? 1 : P.neg) * (1 - Math.abs(o) * 0.05); if (g > e) { e = g; at = o; }
+      }
+      const q = Math.min(v(x, y + side * (at + 6)), v(x, y + side * (at + 10))) / white, m = Math.max(0, Math.min(1, (q - P.dark) / 0.2));
+      /* Quer über einen echten Seitenrand laufen keine Schrift und keine Tabellenlinien */
+      let t = 0; for (let o = -9; o <= 7; o++) { if (o > -3 && o < 3) continue; const i = f.ink[Math.max(0, Math.min(H - 1, y + side * (at + o))) * dy + x * dx]; if (i > t) t = i; }
+      S[x + 1] = S[x] + e; M[x + 1] = M[x] + m; K[x + 1] = K[x] + (l.edge ? 0.5 : t > 30 ? 0 : t > 14 ? 0.5 : 1);
     }
-    return s / (N - 1);
+    return { S, M, K };
   }
-  function rate(f, w, h, q) {
-    const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4, ar = polyArea(q) / (w * h);
-    if (ar < 0.13 || ar > 0.985 || Math.abs(cx / w - 0.5) > 0.27 || Math.abs(cy / h - 0.5) > 0.27) return 0;
-    let sum = 0, min = 1; for (let i = 0; i < 4; i++) { const s = support(f, w, h, q[i], q[(i + 1) % 4], cx, cy); sum += s; if (s < min) min = s; }
-    return min < 0.3 ? 0 : (sum / 4 * 0.6 + min * 0.4) * (0.6 + 0.4 * Math.sqrt(ar));
+  /* Alle Vierecke aus den Linien bewerten. single: eine Buchseite gesucht, also hochkant. Ergebnis: Ecken in 0..1 oder null */
+  const detect = (rgba, w, h, opt) => judge(prepare(rgba, w, h), w, h, opt);
+  function prepare(rgba, w, h) {
+    const f = closed(rgba, w, h), hist = new Uint32Array(256);
+    for (let i = 0; i < f.length; i++) hist[f[i] | 0]++;
+    let k = 255, c = 0; while (k > 1 && (c += hist[k]) < f.length * 0.1) k--;
+    const gain = Math.min(6, 205 / Math.max(20, k)); for (let i = 0; i < f.length; i++) { f[i] = Math.min(255, f[i] * gain); f.ink[i] *= gain; } // dunkle Fotos aufhellen
+    const H = lines(f, w, h, false), V = lines(f, w, h, true), b = byBrightness(f, w, h);
+    if (b) for (let i = 0; i < 4; i++) {
+      const p = b[i], q = b[(i + 1) % 4]; if (i % 2) { const m = (q[0] - p[0]) / (q[1] - p[1] || 1); if (Math.abs(m) < 0.5) V.push({ m, c: p[0] + m * (h / 2 - p[1]) }); } else { const m = (q[1] - p[1]) / (q[0] - p[0] || 1); if (Math.abs(m) < 0.5) H.push({ m, c: p[1] + m * (w / 2 - p[0]) }); }
+    }
+    /* Papierhelligkeit in der Bildmitte */
+    const mid = []; for (let y = h * 0.25 | 0; y < h * 0.75; y += 4) for (let x = w * 0.2 | 0; x < w * 0.8; x += 4) mid.push(f[y * w + x]); mid.sort((a, b) => a - b); 
+    /* Flächensumme der bedruckten Punkte, um Druck außerhalb eines Vierecks sofort zählen zu können */
+    const I = new Uint32Array((w + 1) * (h + 1)); for (let y = 0; y < h; y++) { let s = 0; for (let x = 0; x < w; x++) { if (f.ink[y * w + x] > 30) s++; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + s; } }
+    return { f, H, V, I, white: mid[mid.length * 0.8 | 0] || 1 };
   }
-  /* Beide Wege vergleichen, das am besten belegte Viereck gewinnt. Ergebnis: Ecken in 0..1 oder null */
-  function detect(rgba, w, h) {
-    const f = closed(rgba, w, h), b = byBrightness(f, w, h); let best = b, bv = b ? rate(f, w, h, b) + 0.06 : 0;
-    const H = lines(f, w, h, false), V = lines(f, w, h, true);
+  function judge({ f, H, V, I, white }, w, h, opt) {
+    const print = (x0, y0, x1, y1) => { const c = (v, m) => Math.max(0, Math.min(m, Math.round(v))); x0 = c(x0, w); x1 = c(x1, w); y0 = c(y0, h); y1 = c(y1, h); const a = (x1 - x0) * (y1 - y0), W = w + 1; return x1 <= x0 || y1 <= y0 ? 0 : (I[y1 * W + x1] - I[y0 * W + x1] - I[y1 * W + x0] + I[y0 * W + x0]) / a; };
+    const single = !opt || opt.single !== false, hint = opt && opt.hint;
+    for (const l of H) { l.a = evidence(f, w, h, l, false, 1, white); l.b = evidence(f, w, h, l, false, -1, white); }
+    for (const l of V) { l.a = evidence(f, w, h, l, true, 1, white); l.b = evidence(f, w, h, l, true, -1, white); }
     const meet = (l, v) => { const y = (l.c + l.m * (v.c - v.m * h / 2 - w / 2)) / (1 - l.m * v.m); return [v.c + v.m * (y - h / 2), y]; };
+    const mean = (A, a, b, n) => { a = Math.max(0, Math.min(n - 1, Math.round(a))); b = Math.max(a + 1, Math.min(n, Math.round(b))); return (A[b] - A[a]) / (b - a); };
+    let bv = 0, best = null;
     for (const t of H) for (const u of H) {
       if (u.c - t.c < h * 0.25) continue;
       for (const l of V) for (const r of V) {
         if (r.c - l.c < w * 0.25) continue;
-        const q = [meet(t, l), meet(t, r), meet(u, r), meet(u, l)];
-        if (q.some(p => p[0] < -4 || p[1] < -4 || p[0] > w + 3 || p[1] > h + 3)) continue;
-        const v = rate(f, w, h, q); if (v > bv) { bv = v; best = q; }
+        const A = meet(t, l), B = meet(t, r), C = meet(u, r), D = meet(u, l), q = [A, B, C, D]; let out = false;
+        for (const p of q) if (p[0] < -w * 0.06 || p[1] < -h * 0.06 || p[0] > w * 1.06 || p[1] > h * 1.06) out = true;
+        if (out) continue;
+        const cx = (A[0] + B[0] + C[0] + D[0]) / 4 / w, cy = (A[1] + B[1] + C[1] + D[1]) / 4 / h, ar = polyArea(q) / (w * h);
+        if (ar < 0.13 || Math.abs(cx - 0.5) > 0.27 || Math.abs(cy - 0.5) > 0.27) continue;
+        const s = [mean(t.a.S, A[0], B[0], w), mean(u.b.S, D[0], C[0], w), mean(l.a.S, A[1], D[1], h), mean(r.b.S, B[1], C[1], h)], mn = Math.min(...s); if (mn < 0.2) continue;
+        const m = [mean(t.a.M, A[0], B[0], w), mean(u.b.M, D[0], C[0], w), mean(l.a.M, A[1], D[1], h), mean(r.b.M, B[1], C[1], h)];
+        const sv = (s[0] + s[1] + s[2] + s[3]) / 4 * (1 - P.min) + mn * P.min, mv = (m[0] + m[1] + m[2] + m[3]) / 8 + Math.min(...m) / 2;
+        let v = sv * (1 - P.mar + P.mar * mv) * (1 - P.area + P.area * Math.min(1, Math.sqrt(ar) * 1.15));
+        const n = [mean(t.a.K, A[0], B[0], w), mean(u.b.K, D[0], C[0], w), mean(l.a.K, A[1], D[1], h), mean(r.b.K, B[1], C[1], h)]; v *= 1 - P.ink + P.ink * ((n[0] + n[1] + n[2] + n[3]) / 8 + Math.min(...n) / 2);
+        /* Geht der Druck über oder unter dem Viereck weiter, ist es nur ein Stück der Seite */
+        { const x0 = Math.max(A[0], D[0]), x1 = Math.min(B[0], C[0]), y0 = Math.max(A[1], B[1]), y1 = Math.min(C[1], D[1]), ym = Math.min(A[1], B[1]) - 4, yn = Math.max(C[1], D[1]) + 4, z = print(x0, y0, x1, y1) + 0.02, Q = h * 0.16; v *= 1 - P.out * Math.min(1, (ym > h * 0.04 ? print(x0, ym - Q, x1, ym) : 0) / z * 0.7 + (yn < h * 0.96 ? print(x0, yn, x1, yn + Q) : 0) / z * 0.7); }
+        if (single) { const g = (dist(A, B) + dist(C, D)) / (dist(A, D) + dist(B, C)), off = Math.max(0, 0.58 - g, g - 0.8); v *= 1 - P.asp * Math.min(1, off * 3); }
+        /* Bestätigt den Rand, den die Vorschau gerade zeigt */
+        if (hint) { let far = 0; for (let i = 0; i < 4; i++) far = Math.max(far, Math.hypot(q[i][0] / w - hint[i][0], q[i][1] / h - hint[i][1])); if (far < 0.06) v *= 1 + 0.12 * (1 - far / 0.06); }
+        if (opt && opt.each) opt.each(q, v, { s, m, n }); // nur für Tests
+        if (v > bv) { bv = v; best = q; }
       }
     }
-    if (!best || bv < 0.4) return null;
-    const k = v => Math.max(0, Math.min(1, v)); return order(best).map(p => [k(p[0] / w), k(p[1] / h)]);
+    if (!best || bv < P.ok) return null;
+    const cl = v => Math.max(0, Math.min(1, v)), res = best.map(p => [cl(p[0] / w), cl(p[1] / h)]); res.score = bv; return res;
   }
 
   /* Kanten im großen Foto nachmessen: quer zu jeder Seite den stärksten Sprung suchen und eine Gerade durchlegen */
@@ -352,6 +393,39 @@
     return { d: o, w, h: img.h };
   }
 
+  /* Laufen die Textzeilen waagerecht? >1 ja, <1 eher senkrecht. Blockweise, damit gewölbte Zeilen nicht stören */
+  function upright(img) {
+    const { d, w, h } = img, K = 6; let R = 1, C = 1;
+    for (let by = 1; by < K; by++) for (let bx = 1; bx < K; bx++) {
+      const x0 = (bx - 0.5) * w / K | 0, y0 = (by - 0.5) * h / K | 0, n = Math.min(w, h) / K / 2 | 0, r = new Float32Array(n), c = new Float32Array(n);
+      for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { const v = d[(y0 + y * 2) * w + x0 + x * 2]; r[y] += v / n; c[x] += v / n; }
+      for (let i = 2; i < n; i++) { R += (r[i] - r[i - 2]) ** 2; C += (c[i] - c[i - 2]) ** 2; }
+    }
+    return R / C;
+  }
+
+  /* Daumen, Falzstriche und dunkle Ecken entfernen: große dunkle Flecken, die nur am Rand liegen. Text bleibt */
+  function cleanBlobs(img) {
+    const { d, w, h } = img, Z = 4, W = Math.ceil(w / Z), H = Math.ceil(h / Z), g = new Uint8Array(W * H), lab = new Uint8Array(W * H);
+    for (let y = 0; y < h; y++) { const r = (y >> 2) * W, o = y * w; for (let x = 0; x < w; x++) if (d[o + x] < 170) g[r + (x >> 2)] = 1; }
+    const st = [], e = Math.max(2, Math.round(W * 0.012)), sx = W * 0.15, sy = H * 0.12, nx = W * 0.08;
+    for (let i = 0; i < g.length; i++) {
+      if (!g[i] || lab[i]) continue;
+      const all = [i]; lab[i] = 1; st.push(i); let x0 = W, x1 = 0, y0 = H, y1 = 0;
+      while (st.length) {
+        const p = st.pop(), x = p % W, y = (p / W) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const a = x + dx, b = y + dy, q = b * W + a; if (a >= 0 && b >= 0 && a < W && b < H && g[q] && !lab[q]) { lab[q] = 1; st.push(q); all.push(q); } }
+      }
+      const L = x0 <= e, Rr = x1 >= W - 1 - e, T = y0 <= e, B = y1 >= H - 1 - e, side = x1 < sx || x0 > W - sx, cap = y1 < sy || y0 > H - sy, bh = y1 - y0, bw = x1 - x0;
+      const blob = ((L || Rr) && side && (bh > H * 0.035 || T || B)) || ((T || B) && cap && (bw > W * 0.08 || L || Rr)), streak = (x1 < nx || x0 > W - nx) && bh > H * 0.1;
+      if (blob || streak) for (const p of all) {
+        const cx = p % W, cy = (p / W) | 0;
+        for (let y = Math.max(0, cy * Z - Z); y < Math.min(h, cy * Z + 2 * Z); y++) for (let x = Math.max(0, cx * Z - Z); x < Math.min(w, cx * Z + 2 * Z); x++) d[y * w + x] = 255;
+      }
+    }
+    return img;
+  }
+
   /* Dunkle Reste vom Tisch am Rand weiß machen (nur ein schmaler Streifen, nur was am Rand hängt) */
   function cleanBorder(img) {
     const { d, w, h } = img, B = Math.round(Math.min(w, h) * 0.045), st = [], E = Math.round(Math.min(w, h) * 0.006);
@@ -403,5 +477,5 @@
     return best;
   }
 
-  g.Img = { detect, refine, pad, warp, enhance, gutter, crop, cleanBorder, sharpness, signature, similarity, boxBlur };
+  g.Img = { P, detect, prepare, judge, refine, pad, warp, enhance, gutter, crop, cleanBorder, cleanBlobs, upright, sharpness, signature, similarity, boxBlur };
 })(typeof self !== 'undefined' ? self : globalThis);

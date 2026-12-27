@@ -1,0 +1,32 @@
+// Kamera im Dauerbetrieb in unsichtbarem Edge gegen den lokalen Testserver (Port 8766). Aufruf: node test/kamera.js <ordner> [aufnahmen]
+const PORT=process.env.PORT||'9390';
+const {spawn}=require('child_process'),fs=require('fs'),os=require('os'),path=require('path');
+const exe=['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe','C:/Program Files/Microsoft/Edge/Application/msedge.exe'].find(f=>fs.existsSync(f));
+const p=spawn(exe,['--headless=new','--remote-debugging-port='+PORT+'','--user-data-dir='+fs.mkdtempSync(path.join(os.tmpdir(),'kamera-')),'--no-first-run','--window-size=393,852','about:blank'],{stdio:'ignore'}),z=t=>new Promise(r=>setTimeout(r,t));
+setTimeout(()=>{console.log('ABBRUCH: Zeit um');p.kill();process.exit(2)},110000);
+let bad=0;const ok=(n,c,x)=>{if(!c)bad++;console.log(c?'ok  ':'FEHLER',n,x===undefined?'':JSON.stringify(x))};
+(async()=>{try{
+ let l;for(let i=0;i<40&&!l;i++){await z(250);l=await fetch('http://127.0.0.1:'+PORT+'/json').then(r=>r.json()).catch(()=>null)}
+ const ws=new WebSocket(l.find(t=>t.type==='page').webSocketDebuggerUrl);await new Promise(r=>ws.onopen=r);let n=0;const w={},errs=[];
+ ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.method==='Runtime.exceptionThrown')errs.push(m.params.exceptionDetails.exception?.description);if(w[m.id])w[m.id](m.result||m.error)};
+ const c=(method,params={})=>new Promise(r=>{w[++n]=r;ws.send(JSON.stringify({id:n,method,params}))});
+ const ev=async x=>{const r=await c('Runtime.evaluate',{expression:`(async()=>{${x}})()`,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw new Error(r.exceptionDetails.exception.description);return r.result.value};
+ await c('Runtime.enable');await c('Emulation.setDeviceMetricsOverride',{width:393,height:852,deviceScaleFactor:1.5,mobile:true});await c('Page.navigate',{url:'http://localhost:8766/'});await z(1500);
+ await ev(`window.bm=async n=>createImageBitmap(await(await fetch('/bilder/'+n+'.jpg')).blob());window.F={img:await bm('e1'),torch:false,calls:0,refuse:false,opened:0};const k=document.createElement('canvas');k.width=2160;k.height=3840;const x=k.getContext('2d');setInterval(()=>x.drawImage(F.img,Math.random()*6,Math.random()*6),80);
+  Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>{F.opened++;F.torch=false;const s=k.captureStream(12),t=s.getVideoTracks()[0];t.getCapabilities=()=>({torch:true});t.getSettings=()=>({torch:F.torch});t.applyConstraints=async q=>{F.calls++;F.torch=q.advanced[0].torch&&!F.refuse};return s}}});auto.on=false;$('new').click()`);await z(3500);
+ const t=JSON.parse(fs.readFileSync(path.join(process.argv[2],'truth_e.json'),'utf8'))[1].quad;
+ const o=await ev(`const b=$('preview'),r=b.getBoundingClientRect(),k=Math.min(r.width/b.width,r.height/b.height);return {p:$('edge').firstElementChild.getAttribute('points'),k,x:(r.width-b.width*k)/2,y:(r.height-b.height*k)/2,w:b.width,h:b.height,px:[...b.getContext('2d').getImageData(b.width/2,b.height/2,1,1).data],ver:VERSION}`);
+ const P=(o.p||'').split(' ').map(q=>q.split(',').map(Number)),off=P.length===4?Math.max(...P.map((q,i)=>Math.hypot(q[0]-o.x-t[i][0]/2160*o.w*o.k,q[1]-o.y-t[i][1]/3840*o.h*o.k))):99;ok('Vorschau zeigt Bild',o.px[0]>40,[o.w,o.h,o.px]);ok('Rahmen liegt auf der Seite',off<9,off.toFixed(1)+' px');
+ await ev(`$('camLight').click()`);await z(900);ok('Licht an',await ev(`return F.torch&&cam.light`));
+ await ev(`F.torch=false;cam.lightAt=0`);await z(1800);ok('Licht kommt von selbst wieder',await ev(`return F.torch&&cam.light&&F.opened===2`));
+ await ev(`$('camLight').click()`);await z(300);ok('Licht aus',await ev(`return !F.torch&&!cam.light`));await ev(`$('camLight').click()`);await z(1500);ok('Licht nach Aus und An',await ev(`return F.torch&&F.opened===3`));
+ const N=+process.argv[3]||75,T=await ev(`const T=[];F.shots=[];for(const n of ['e0','e2','e3','e4','e5'])F[n]=await bm(n);for(let i=0;i<${N};i++){F.img=F[['e0','e2','e3','e4','e5'][i%5]];await new Promise(r=>setTimeout(r,60));const t=performance.now();await shoot();T.push(performance.now()-t)}return T`);
+ const m=a=>Math.round(a.reduce((x,y)=>x+y,0)/a.length);ok(N+' Aufnahmen, Tempo bleibt gleich',m(T.slice(-10))<m(T.slice(0,10))*1.4,[m(T.slice(0,10)),m(T.slice(-10))]);
+ const e=await ev(`const p=await loadPages(doc.id);return {n:p.length,ohne:p.filter(x=>!x.edge).length,ocr:p.filter(x=>x.ocr).length,left:Ocr.left,light:F.torch,quad:!!auto.quad,form:p.map(x=>x.w/x.h),bad:p.map((x,i)=>[i%5,x.edge,(x.w/x.h).toFixed(3)]).filter(a=>!a[1]||Math.abs(a[2]-.624)>.01).slice(0,9)}`);
+ ok('alle gespeichert',e.n===N,e.n);ok('Rand immer erkannt',e.ohne===0,e.bad);ok('Format gleich',Math.max(...e.form)-Math.min(...e.form)<.02);ok('Texterkennung pausiert',e.ocr===0&&e.left>=N,[e.ocr,e.left]);ok('Licht noch an',e.light);
+ await ev(`F.refuse=true;F.torch=false;cam.lightAt=0`);await z(3200);ok('Licht verweigert: Hinweis',await ev(`return !cam.light&&/zu warm/.test($('toast').innerText)`));
+ await ev(`await leaveCam()`);const z0=Date.now();let fertig=0;while(!fertig&&Date.now()-z0<30000){await z(1000);fertig=await ev(`return (await loadPages(doc.id)).filter(x=>x.ocr===1).length`)}ok('Texterkennung läuft danach',fertig>0,[fertig,((Date.now()-z0)/1000|0)+' s',await ev(`return [Ocr.left,Ocr.problem]`)]);if(process.env.NEU){const r=await ev(`const o={},d={id:'q',name:'gemischt',created:1,changed:1,double:true,modeSet:true,sideRot:270};await S.tx(s=>{s.docs.put(d)});const b=await bm('b20'),k=new OffscreenCanvas(2160,3840),x=k.getContext('2d');x.translate(0,3840);x.rotate(-Math.PI/2);x.drawImage(b,0,0);
+   o.quer=(await addShot(d,await createImageBitmap(k),10)).recs.length;o.breit=(await addShot(d,b,20)).recs.length;o.hochkant=(await addShot(d,await bm('e0'),30)).recs.length;o.einzel=(await addShot({...d,double:false},await bm('e1'),40)).recs.length;
+   await openDoc('q');o.vor=pages.map(p=>[p.side,p.edge]).length;const p=againAll();await new Promise(r=>setTimeout(r,200));o.frage=[...document.querySelectorAll('#sheet button')].map(x=>x.textContent);document.querySelector('#sheet button').click();await p;o.nach=pages.length;o.ord=pages.every((p,i)=>!i||p.ord>pages[i-1].ord);o.form=pages.map(p=>+(p.w/p.h).toFixed(2));return o`);ok('Gemischten Scan neu aufbereiten',r.quer===2&&r.breit===2&&r.hochkant===1&&r.einzel===1&&r.vor===6&&r.nach===6&&r.ord,r);}
+ ok('keine Skriptfehler',!errs.length,errs);
+}catch(e){bad++;console.log('ABBRUCH',e.message)}finally{p.kill();process.exit(bad?1:0)}})();

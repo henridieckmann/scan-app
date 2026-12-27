@@ -1,0 +1,4 @@
+// Randerkennung am aufgeschlagenen Buch messen: Überdeckung (IoU) mit der wahren Seite. node test/check_book.js <ordner> <von> <bis> [alt/image.js]
+const fs=require('fs');require(process.argv[5]||'../image.js');const {iou}=require('./iou.js'),I=globalThis.Img,d=process.argv[2],w=1080,h=1920,T=JSON.parse(fs.readFileSync(d+'/truth_k.json','utf8')),out={};let ms=0,n=0;
+for(let i=+process.argv[3];i<Math.min(T.length,+process.argv[4]);i++){const t=T[i],g=t.quad.map(p=>[p[0]/w,p[1]/h]),B=new Uint8Array(fs.readFileSync(`${d}/k${i}.rgba`)),s=new Uint8Array(fs.readFileSync(`${d}/ks${i}.rgba`));const a=performance.now(),q0=I.detect(s,202,360,{single:true});ms+=performance.now()-a;n++;const q=q0&&I.refine(B,w,h,q0);out[i]={q,e0:q0?iou(q0,g):0,e:q?iou(q,g):0};}
+console.log(JSON.stringify({out,ms:ms/n}));

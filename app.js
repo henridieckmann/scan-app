@@ -1,3 +1,4 @@
+const VERSION = 6;
 'use strict';
 const $ = id => document.getElementById(id), S = Store;
 const uid = () => crypto.randomUUID();
@@ -31,7 +32,8 @@ function sheet(title, text, buttons, input) {
 }
 function show(name) {
   screen = name; for (const s of ['home', 'doc', 'cam', 'view', 'crop']) $(s).hidden = s !== name;
-  Ocr.setLimit(name === 'cam' ? 1 : 2);
+  Ocr.setLimit(name === 'cam' ? 0 : 2); // beim Scannen pausieren: spart Wärme, sonst schaltet iOS das Licht ab
+  if (name === 'home' && show.fresh) location.reload();
 }
 const blobUrl = buf => { const u = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' })); urls.push(u); return u; };
 const freeUrls = () => { urls.forEach(u => URL.revokeObjectURL(u)); urls = []; };
@@ -59,7 +61,7 @@ const pagesIn = docs => docs.reduce((a, d) => a + (shelf.by[d.id] ? shelf.by[d.i
 async function home(keep) {
   doc = null; show('home'); if (!keep) hsel = null; await readShelf(); drawShelf();
   const e = navigator.storage && navigator.storage.estimate && await navigator.storage.estimate().catch(() => null);
-  $('space').textContent = e && shelf.docs.length ? `${mb(e.usage)} belegt · alles liegt nur auf diesem Gerät` : '';
+  $('space').textContent = (e && shelf.docs.length ? `${mb(e.usage)} belegt · alles nur auf diesem Gerät · ` : '') + 'Version ' + VERSION;
 }
 function drawShelf() {
   freeUrls(); G.open = null; const f = shelf.folders.find(x => x.id === folder); if (!f && folder !== ARCH) folder = null;
@@ -366,8 +368,8 @@ function isBlur(v) {
   sharpLog.push(v); if (sharpLog.length > 40) sharpLog.shift(); return sharpLog.length > 6 && v < m * 0.5;
 }
 /* Eine Aufnahme verarbeiten und in einem Rutsch speichern */
-async function addShot(d, bitmap, ord, replaceShot, skipSame) {
-  const double = d.double, r = await process({ bitmap, double, sideRot: d.sideRot, doc: d.id }, [bitmap]), shot = uid();
+async function addShot(d, bitmap, ord, replaceShot, skipSame, hint) {
+  const double = d.double, r = await process({ bitmap, double, sideRot: d.sideRot, doc: d.id, hint }, [bitmap]), shot = uid();
   if (skipSame && r.same > 0.36) return { recs: [], r }; // Automatik hat dieselbe Seite noch einmal erwischt
   const recs = r.pages.map((p, i) => ({ id: uid(), doc: d.id, shot, side: i, ord: ord + i, w: p.w, h: p.h, thumb: p.thumb, ocr: 0, edge: r.found, same: !replaceShot && r.same > 0.3, blur: isBlur(p.sharp) }));
   const old = replaceShot ? (await S.all('pages', d.id)).filter(p => p.shot === replaceShot) : [];
@@ -407,9 +409,9 @@ async function flipAll() {
 }
 /* Alte Aufnahmen mit der aktuellen Bildverarbeitung neu rechnen; von Hand gesetzte Ecken bleiben */
 async function againAll() {
-  if (!await sheet('Alle Seiten neu aufbereiten?', 'Rand, Ausrichtung und Kontrast werden aus den Originalfotos neu berechnet.', [['1', 'Als Einzelseiten', 'primary'], ['2', 'Als Doppelseiten']]).then(v => (againAll.double = v === '2', v))) return;
+  if (!await sheet('Alle Seiten neu aufbereiten?', 'Rand, Ausrichtung und Kontrast werden aus den Originalfotos neu berechnet.', [['0', 'Wie aufgenommen', 'primary'], ['1', 'Alles als Einzelseiten'], ['2', 'Alles als Doppelseiten']]).then(v => (againAll.as = v, v))) return;
   const shots = await S.all('shots', doc.id); let n = 0;
-  for (const x of shots) { toast(`Seite ${++n}/${shots.length} …`); if (!await redoShot(x.id, { quad: x.handmade ? x.quad : null, rot: null, cut: null, double: againAll.double, manual: false })) return; }
+  for (const x of shots) { toast(`Seite ${++n}/${shots.length} …`); if (!await redoShot(x.id, { quad: x.handmade ? x.quad : null, rot: null, cut: null, double: againAll.as === '0' ? x.double : againAll.as === '2', manual: false })) return; }
   await openDoc(doc.id); await renumber(); toast('Fertig');
 }
 function importPhotos() {
@@ -430,6 +432,31 @@ function importPhotos() {
 }
 
 /* ---------- Kamera ---------- */
+/* Vorschau selbst zeichnen: Die Videofläche von iOS schrumpft nach dem Drehen manchmal, dann passte der Rahmen nicht mehr zum Bild */
+const pv = $('preview'), pc = pv.getContext('2d', { alpha: false });
+function paint(st) {
+  const v = $('video'); if (!cam.on || cam.stream !== st) return;
+  if (v.videoWidth && !document.hidden) {
+    const k = Math.min(1, 900 / Math.min(v.videoWidth, v.videoHeight)), w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
+    if (pv.width !== w || pv.height !== h) { pv.width = w; pv.height = h; auto.reset(); drawEdge(null, v); }
+    pc.drawImage(v, 0, 0, w, h);
+  }
+  v.requestVideoFrameCallback ? v.requestVideoFrameCallback(() => paint(st)) : setTimeout(() => requestAnimationFrame(() => paint(st)), 25);
+}
+/* Licht: gemerkter Wunsch, wird nach jedem Neustart der Kamera wieder gesetzt */
+const track = () => cam.stream && cam.stream.getVideoTracks()[0], pause = t => new Promise(r => setTimeout(r, t));
+const dark = () => { const t = track(), s = t && t.getSettings ? t.getSettings() : {}; return 'torch' in s && !s.torch; };
+async function light(fresh) {
+  const t = track(), on = !!cam.light; $('camLight').classList.toggle('on', on); if (!t) return; cam.lightAt = Date.now();
+  /* Zweites Einschalten auf derselben Kamera greift auf dem iPhone oft nicht: Kamera kurz neu öffnen */
+  if (on && !fresh && cam.torchUsed) return openStream();
+  try { await t.applyConstraints({ advanced: [{ torch: on }] }); } catch (_) { if (on && !fresh) return openStream(); }
+  cam.torchUsed = true; if (!on) return; await pause(500);
+  if (cam.stream && track() === t && cam.light && dark()) {
+    if (!fresh) return openStream();
+    cam.light = false; $('camLight').classList.remove('on'); toast('Das iPhone lässt das Licht gerade nicht zu, vermutlich ist es zu warm. Kurz abkühlen lassen');
+  }
+}
 const cam = { stream: null, on: false, busy: 0, nextOrd: 10, replace: null, count: 0, timer: 0, wake: null, chain: Promise.resolve() };
 const live = document.createElement('canvas'), lx = live.getContext('2d', { willReadFrequently: true });
 let actx = null;
@@ -452,12 +479,12 @@ async function openStream() {
   closeStream(); state('Kamera startet …');
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return state('Kamera hier nicht verfügbar');
   try {
-    const st = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+    const st = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 24, max: 30 } } });
     if (!cam.on) { st.getTracks().forEach(t => t.stop()); return; }
     cam.stream = st; const v = $('video'), t = st.getVideoTracks()[0]; v.srcObject = st; await v.play().catch(() => {});
-    const caps = t.getCapabilities ? t.getCapabilities() : {}; $('camLight').hidden = !caps.torch; $('camLight').classList.remove('on');
+    const caps = t.getCapabilities ? t.getCapabilities() : {}; $('camLight').hidden = !caps.torch; cam.torchUsed = false; if (cam.light && caps.torch) light(true);
     t.onended = () => { if (cam.on && !document.hidden) openStream(); };
-    auto.reset(); clearInterval(cam.timer); cam.timer = setInterval(tick, 125); state('Buch ins Bild halten');
+    auto.reset(); clearInterval(cam.timer); cam.timer = setInterval(tick, 125); paint(st); state('Buch ins Bild halten');
   } catch (e) { state(e.name === 'NotAllowedError' ? 'Kamera nicht erlaubt' : 'Kamera nicht verfügbar'); toast(e.name === 'NotAllowedError' ? 'Bitte Kamera erlauben: Einstellungen › Apps › Safari › Kamera' : 'Kamera: ' + e.message); }
 }
 function closeStream() { clearInterval(cam.timer); if (cam.stream) { cam.stream.getTracks().forEach(t => { t.onended = null; t.stop(); }); cam.stream = null; } $('video').srcObject = null; $('edge').firstElementChild.setAttribute('points', ''); $('edge').lastElementChild.setAttribute('visibility', 'hidden'); }
@@ -470,13 +497,13 @@ function drawModes() {
 }
 $('segMode').onclick = e => { if (!e.target.dataset.v) return; doc.double = e.target.dataset.v === '2'; doc.modeSet = true; localStorage.setItem('double', doc.double ? '1' : '0'); drawModes(); auto.reset(); saveDoc().catch(fail); };
 $('camAuto').onclick = () => { auto.on = !auto.on; localStorage.setItem('auto', auto.on ? '1' : '0'); auto.reset(); drawModes(); };
-$('camLight').onclick = async () => { const on = !$('camLight').classList.contains('on'); try { await cam.stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: on }] }); $('camLight').classList.toggle('on', on); } catch (_) { toast('Licht geht mit dieser Kamera nicht'); } };
+$('camLight').onclick = () => { cam.light = !cam.light; light().catch(fail); };
 
 /* Automatik: Blättern erkennen, dann warten, bis Bild und Buchrand ruhig sind */
 const GW = 48, GH = 27;
 const auto = {
   on: localStorage.getItem('auto') !== '0', armed: true, prev: null, still: 0, moved: 0, base: 1.5, quad: null, miss: 0, n: 0,
-  reset() { this.armed = true; this.prev = null; this.still = -6; this.moved = 0; this.quad = null; this.miss = 0; }
+  reset() { this.armed = true; this.prev = null; this.still = -6; this.moved = 0; this.quad = this.next = null; this.miss = this.sure = 0; edgeNo++; edgeBusy = 0; }
 };
 function motion(px, w, h) {
   const g = new Float32Array(GW * GH), c = new Uint16Array(GW * GH); let m = 0;
@@ -491,11 +518,9 @@ function tick() {
   if (live.width !== w || live.height !== h) { live.width = w; live.height = h; auto.reset(); }
   lx.drawImage(v, 0, 0, w, h); const px = lx.getImageData(0, 0, w, h).data, mv = motion(px, w, h);
   auto.last = mv;
-  if (++auto.n % 2 === 0) {
-    const q = Img.detect(px, w, h);
-    if (q && auto.quad && Math.max(...q.map((p, i) => Math.hypot(p[0] - auto.quad[i][0], p[1] - auto.quad[i][1]))) > 0.025) auto.still = Math.min(auto.still, 1);
-    auto.quad = q; auto.miss = q ? 0 : auto.miss + 1; drawEdge(q, v);
-  }
+  if (cam.light && Date.now() - cam.lightAt > 15000) { cam.lightAt = Date.now(); if (dark()) light().catch(fail); }
+  /* Rand suchen, solange sich etwas bewegt; steht das Bild still, reicht einmal pro Sekunde */
+  if (++auto.n % (auto.quad && mv < 1.2 && auto.sure > 3 ? 8 : 2) === 0) findEdge(px, w, h);
   /* Schwelle passt sich an die Ruhe der Hand an; bei hellem Tisch ist Blättern nur schwach zu sehen */
   const turn = Math.max(4, Math.min(9, auto.base * 2.2 + 1.5));
   if (mv > turn) auto.moved++; else { auto.moved = Math.max(0, auto.moved - 0.2); auto.base = auto.base * 0.92 + Math.min(mv, 5) * 0.08; }
@@ -509,6 +534,29 @@ function tick() {
   if (!auto.quad) return state(auto.miss > 6 ? 'Kein Rand: Knopf drücken' : 'Buch ins Bild halten');
   if (auto.still < 5) return state('Ruhig halten');
   auto.armed = false; auto.moved = 0; shoot(true);
+}
+let edgeJob = null, edgeBusy = 0, edgeNo = 0;
+function findEdge(px, w, h) {
+  if (edgeBusy && Date.now() - edgeBusy < 4000) return;
+  if (!edgeJob || edgeBusy) {
+    if (edgeJob) edgeJob.terminate(); edgeJob = new Worker('edge-worker.js');
+    edgeJob.onmessage = e => { if (e.data.no !== edgeNo) return; edgeBusy = 0; if (cam.on && cam.stream) settle(e.data.q); };
+    edgeJob.onerror = () => { edgeJob.terminate(); edgeJob = null; edgeBusy = 0; };
+  }
+  edgeBusy = Date.now(); edgeJob.postMessage({ no: ++edgeNo, px: px.buffer, w, h, single: !doc.double, hint: auto.quad }, [px.buffer]);
+}
+/* Rahmen beruhigen: kleine Änderungen gleiten, ein Sprung zählt erst, wenn er sich bestätigt */
+function settle(q) {
+  const far = (a, b) => Math.max(...a.map((p, i) => Math.hypot(p[0] - b[i][0], p[1] - b[i][1]))), old = auto.quad;
+  if (!q) { auto.miss++; auto.next = null; if (auto.miss > 2) { auto.quad = null; auto.sure = 0; } }
+  else if (!old) { auto.quad = q; auto.miss = auto.sure = 0; }
+  else {
+    auto.miss = 0; const d = far(q, old);
+    if (d < 0.04) { auto.quad = q.map((p, i) => lerp(old[i], p, d > 0.012 ? 0.7 : 0.35)); auto.sure++; auto.next = null; if (d > 0.025) auto.still = Math.min(auto.still, 1); }
+    else if (auto.next && far(q, auto.next) < 0.05) { auto.quad = q; auto.next = null; auto.sure = 0; auto.still = Math.min(auto.still, 1); }
+    else { auto.next = q; auto.sure = 0; auto.still = Math.min(auto.still, 1); }
+  }
+  drawEdge(auto.quad, $('video'));
 }
 const tall = (q, v) => Math.hypot((q[3][0] - q[0][0]) * v.videoWidth, (q[3][1] - q[0][1]) * v.videoHeight) > Math.hypot((q[1][0] - q[0][0]) * v.videoWidth, (q[1][1] - q[0][1]) * v.videoHeight);
 function drawEdge(q, v) {
@@ -526,8 +574,8 @@ async function shoot(byAuto) {
   cam.count += rep ? 0 : guess; $('camCount').textContent = cam.count;
   auto.armed = false; auto.moved = 0;
   try {
-    const bmp = await createImageBitmap(v);
-    const job = cam.chain = cam.chain.catch(() => {}).then(() => addShot(d, bmp, ord, rep, byAuto === true && !rep));
+    const hint = auto.quad, bmp = await createImageBitmap(v);
+    const job = cam.chain = cam.chain.catch(() => {}).then(() => addShot(d, bmp, ord, rep, byAuto === true && !rep, hint));
     const { recs, r } = await job; if (!recs.length) { cam.count -= guess; $('camCount').textContent = cam.count; return; }
     if (!rep && recs.length !== guess) { cam.count += recs.length - guess; $('camCount').textContent = cam.count; } setLast(recs[recs.length - 1].thumb);
     if (screen === 'cam') {
@@ -679,9 +727,9 @@ async function give(files) {
 
 /* Neue Fassung geladen: auf der Startseite gleich übernehmen */
 let hadSw = navigator.serviceWorker && navigator.serviceWorker.controller;
-if (hadSw) navigator.serviceWorker.addEventListener('controllerchange', () => { if (screen === 'home' && !hsel && !$('sheet').open && !jobs.size) location.reload(); });
+if (hadSw) navigator.serviceWorker.addEventListener('controllerchange', () => { show.fresh = true; if (screen === 'home' && !hsel && !$('sheet').open && !jobs.size) location.reload(); });
 
 /* ---------- Start ---------- */
 $('install').hidden = standalone || !/iPhone|iPad/.test(navigator.userAgent);
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(e => console.error(e));
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').then(r => document.addEventListener('visibilitychange', () => { if (!document.hidden) r.update().catch(() => {}); })).catch(e => console.error(e));
 home().then(async () => { const open = (await S.all('pages')).filter(p => !p.ocr).sort((a, b) => a.ord - b.ord); Ocr.add(open.map(p => p.id)); }).catch(fail);
